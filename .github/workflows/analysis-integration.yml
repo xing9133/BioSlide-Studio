@@ -1,0 +1,53 @@
+name: Three-workstation integration
+on:
+  push:
+    paths:
+      - '.github/workflows/analysis-integration.yml'
+      - 'scripts/analysis_integration.py'
+      - 'src/bioslide/analysis_*.py'
+      - 'src/bioslide/result_registry.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  actual-engines:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: xing9133/BioImage-Quant-Pro
+          ref: c23e369578ce64517fedef75b2bfb45aff45e763
+          path: _quant
+      - uses: actions/checkout@v4
+        with:
+          repository: xing9133/BioImage-Adaptive-Lab
+          ref: a73aaeff5270bd9279925d483d2d5ef0734bd77e
+          path: _adaptive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install independent environments
+        run: |
+          python -m venv .venv-slide
+          python -m venv .venv-quant
+          python -m venv .venv-adaptive
+          .venv-slide/bin/python -m pip install -e ".[openslide]"
+          .venv-quant/bin/python -m pip install -e ./_quant
+          .venv-adaptive/bin/python -m pip install -r _adaptive/requirements.txt
+      - name: Fetch licensed public SVS fixture
+        run: .venv-slide/bin/python scripts/fetch_test_samples.py svs
+      - name: Prepare untouched native and RGB handoffs
+        run: .venv-slide/bin/python scripts/analysis_integration.py prepare integration-output --svs test-data/svs/CMU-1-Small-Region.svs
+      - name: Quant Pro actual receiver and algorithms
+        run: .venv-quant/bin/python scripts/analysis_integration.py quant integration-output
+      - name: Adaptive Lab actual native receiver and algorithm
+        run: PYTHONPATH="$PWD/_adaptive" .venv-adaptive/bin/python scripts/analysis_integration.py adaptive integration-output
+      - name: Verify result return, masks and original source hashes
+        run: .venv-slide/bin/python scripts/analysis_integration.py verify integration-output --svs test-data/svs/CMU-1-Small-Region.svs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: integration-report
+          path: integration-output/integration-report.json
+          if-no-files-found: error
