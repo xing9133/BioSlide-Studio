@@ -1585,3 +1585,119 @@ def test_workspace_view_modes(app,tmp_path):
         assert not second._left_dock.isHidden()
     finally:
         second.close()
+
+
+def test_pending_display_changes_settle_before_lock_and_switch(app,tmp_path):
+    from PySide6.QtCore import QSettings
+    prefs=QSettings(str(tmp_path/"pending.ini"),QSettings.Format.IniFormat)
+    paths=[]
+    for i in range(2):
+        path=tmp_path/f"pending-{i}.ome.tif"
+        tifffile.imwrite(path,np.full((2,128,128),1000+i*100,dtype=np.uint16),ome=True,
+                         photometric="minisblack",tile=(32,32),
+                         metadata={"axes":"CYX","Channel":{"Name":["DAPI","FITC"]}})
+        paths.append(path)
+    w=MainWindow(settings=prefs);w.show();app.processEvents()
+    try:
+        w.open_path(paths[0]);p=w.fluorescence_panel
+        p.mode.setChecked(True)
+        p.window_sliders["gamma"].setValue(170)
+        assert p._preview_timer.isActive()
+        p.lock.setChecked(True)
+        assert p.styles[0].gamma==pytest.approx(1.7)
+        assert w.canvas.fluorescence[0].gamma==pytest.approx(1.7)
+        p.lock.setChecked(False)
+        p.window_sliders["gamma"].setValue(220)
+        p.compare.setChecked(True)
+        assert p.styles[0].gamma==pytest.approx(2.2)
+        assert w.canvas.fluorescence[0].gamma==1
+        p.compare.setChecked(False)
+        p.window_sliders["gamma"].setValue(260)
+        w.canvas.history_reviewed=True
+        assert w.export_preflight()
+        assert w.canvas.fluorescence[0].gamma==pytest.approx(2.6)
+        p.window_sliders["gamma"].setValue(310)
+        w.open_path(paths[1])
+        assert not p._preview_timer.isActive()
+        assert w.canvas.fluorescence is None
+        w.open_path(paths[0])
+        assert w.canvas.fluorescence[0].gamma==pytest.approx(3.1)
+        drain(w.canvas)
+    finally:
+        w.close()
+
+
+def test_repeated_real_tiff_switch_archive_and_resource_release(app,tmp_path):
+    """Repeated actual OME-TIFF opens; not a native-vendor or full RSS benchmark."""
+    import hashlib,time
+    from PySide6.QtCore import QSettings
+    from bioslide.roi import fixed_roi
+    from bioslide.viewer import MAX_VISIBLE
+    from bioslide.roi_export import preview_display,export_bundle
+    from PIL import Image
+    paths=[]
+    for i in range(6):
+        path=tmp_path/f"animal-{i}.ome.tif"
+        yy,xx=np.indices((256,320))
+        planes=np.stack([xx+yy+i*5000,2*xx+yy+i*5000]).astype(np.uint16)
+        tifffile.imwrite(path,planes,ome=True,photometric="minisblack",tile=(32,32),
+                         metadata={"axes":"CYX","Channel":{"Name":["DAPI","FITC"]}})
+        paths.append(path)
+    hashes={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+    settings=QSettings(str(tmp_path/"stress.ini"),QSettings.Format.IniFormat)
+    w=MainWindow(settings=settings);w.resize(1366,768);w.show();app.processEvents()
+    expected={};closed_count=0;peak=0;start=time.perf_counter()
+    previous=None
+    try:
+        w.add_paths(paths)
+        for iteration in range(24):
+            i=iteration%len(paths);path=paths[i]
+            w.open_path(path);c=w.canvas;p=w.fluorescence_panel
+            if previous is not None:
+                assert previous._closed
+                closed_count+=1
+            previous=c.reader
+            assert c.reader is not None and not c.reader._closed
+            if i not in expected:
+                c.history_reviewed=True
+                c.add_roi(fixed_roi(100+i*12,120,64,64,0,"pixels",c.reader.info))
+                c.edit_roi(0,"Control" if i%2==0 else "Model",f"CA1-{i}","stress")
+                p.mode.setChecked(True)
+                p.set_window(0,0,15000,1.+i*.1)
+                expected[i]=(c.rois[0],w.current_recipe())
+            else:
+                assert c.rois==[expected[i][0]]
+                assert w.current_recipe()==expected[i][1]
+            for n in range(4):
+                c.set_angle((iteration*13+n*21)%180)
+                c.zoom_at(1.05,QPointF(c.width()/2,c.height()/2))
+                c.load_next()
+                assert len(c.pending)<=MAX_VISIBLE
+                peak=max(peak,c.cache.used_bytes)
+                assert peak<=64*1024**2
+            if iteration%6==0:drain(c)
+        c=w.canvas
+        drain(c)
+        roi=c.rois[0]
+        options=dict(styles=c.fluorescence,aliases=("DAPI","IBA1"),channels=c.channels)
+        # Exclusively own decoder for preview/export, as the application does.
+        c.external_read=True;c.timer.stop();c.wait_for_read()
+        try:
+            image,_=preview_display(c.reader,roi,"Merge",**options)
+            dest=tmp_path/"stress-export"
+            export_bundle(c.reader,roi,dest,**options)
+            np.testing.assert_array_equal(np.asarray(image),np.asarray(Image.open(dest/"display_Merge.png")))
+        finally:
+            c.external_read=False;c.refresh()
+    finally:
+        w.close()
+    assert previous._closed and w.canvas._executor is None
+    assert w.canvas.cache.used_bytes==0 and not w.canvas.busy
+    for p in paths:
+        assert hashlib.sha256(p.read_bytes()).hexdigest()==hashes[p]
+        # A lingering TIFF handle would commonly block rename on Windows.
+        renamed=p.with_name(p.name+".check")
+        p.rename(renamed);renamed.rename(p)
+    print("REAL_TIFF_SWITCH_STRESS",{"slides":6,"opens":24,"closed_prior_readers":closed_count,
+          "peak_tile_cache_bytes":peak,"source_hashes_unchanged":True,
+          "elapsed_s":round(time.perf_counter()-start,3)})
