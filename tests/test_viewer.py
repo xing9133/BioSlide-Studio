@@ -1145,3 +1145,65 @@ def test_direct_view_controls_and_roi_presets(app):
         drain(c)
     finally:
         w.close()
+
+
+def test_fixed_roi_hover_is_non_mutating_and_modes_sync(app):
+    from PySide6.QtCore import QPointF
+    from PySide6.QtTest import QTest
+    w=MainWindow()
+    w.show()
+    app.processEvents()
+    try:
+        w.demo()
+        w.quick_roi_mode("pixels")
+        c=w.canvas
+        p=w.roi_panel
+        p.width_box.setValue(128)
+        p.height_box.setValue(128)
+        q=c.screen_at(QPointF(1000,1000))
+        candidate=c.fixed_roi_preview(q)
+        assert candidate is not None and candidate[1]
+        assert not c.rois
+        c.roi_hover=q
+        assert not c.grab().isNull()
+        c.add_roi(candidate[0])
+        assert c.fixed_roi_preview(q)[1] is False
+        c.history_reviewed=False
+        assert c.fixed_roi_preview(c.screen_at(QPointF(2000,2000)))[1] is False
+        assert w.quick_modes["pixels"].isChecked()
+        w.quick_roi_mode("free")
+        assert w.quick_modes["free"].isChecked()
+        assert not w.quick_modes["pixels"].isChecked()
+        assert c.roi_hover is None
+        w.quick_modes["free"].trigger()
+        assert w.quick_modes["free"].isChecked()
+        w.resize(1366,768)
+        QTest.qWait(100)
+        assert w.width()<=1366 and w.height()<=768
+        assert c.width()>=320 and c.height()>=240
+    finally:
+        w.close()
+
+
+def test_mask_opacity_slider_live_and_cancel(app):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QSlider
+    w=MainWindow()
+    w.show()
+    app.processEvents()
+    try:
+        original=w.result_opacity
+        seen=[]
+        def change():
+            d=app.activeModalWidget()
+            slider=d.findChild(QSlider)
+            slider.setValue(73)
+            seen.append(w.canvas.result_opacity)
+            d.reject()
+        QTimer.singleShot(100,change)
+        w.set_result_opacity()
+        assert seen==[.73]
+        assert w.result_opacity==original
+        assert w.canvas.result_opacity==original
+    finally:
+        w.close()
