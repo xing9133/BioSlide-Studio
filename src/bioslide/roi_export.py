@@ -103,7 +103,7 @@ class ScaleStyle:
 
 def safe_name(value):
     import re
-    value=re.sub(r'[^\w.-]+','_',str(value),flags=re.UNICODE).strip(" ._-")[:48]
+    value=re.sub(r'[^\w.-]+','_',str(value),flags=re.UNICODE).strip(" ._-")[:24]
     return value or "NA"
 
 def roi_name(source,roi,index,mode="default"):
@@ -235,7 +235,7 @@ def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fm
         if native:
             for i,name in enumerate(info.channels):
                 check_cancel(cancel)
-                filename=f"{prefix}raw_C{i+1:02d}.tif"
+                filename=f"{prefix}raw_C{i+1:02d}"+("_"+safe_name(aliases[i]) if prefix else "")+".tif"
                 write_native(temp/filename,reader,roi,i,bigtiff,cancel)
                 files.append({"file":filename,"kind":"native_exact","channel":i,"name":name,"alias":aliases[i]})
         def save_display(name,indices,ss,label,rgb=False):
@@ -243,7 +243,7 @@ def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fm
             a=render_display(reader,roi,indices,ss,cancel,brightfield,rgb)
             im,bar=annotate(a,roi,info,label if labels else "",scale,scale_style)
             ext={"png":"png","jpeg":"jpg","tiff":"tif"}[fmt]
-            fn=f"{prefix}display_{name}.{ext}"
+            fn=f"{prefix}display_{name}"+("_"+safe_name(label) if prefix and name.startswith("C") else "")+f".{ext}"
             opts={"quality":95,"subsampling":0} if fmt=="jpeg" else {}
             im.save(temp/fn,format=fmt.upper(),**opts)
             with (temp/fn).open("rb") as stream:
