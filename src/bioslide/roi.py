@@ -24,6 +24,10 @@ class ROI:
     note: str=""
     uid: str=field(default_factory=lambda:uuid4().hex)
     export_count: int=0
+    legacy_source: str=""
+    legacy_name: str=""
+    legacy_kind: str=""
+    legacy_points: tuple=()
     def __post_init__(self):
         if any(not math.isfinite(v) for v in (self.cx,self.cy,self.angle)):
             raise ValueError("invalid ROI coordinate")
@@ -38,6 +42,15 @@ class ROI:
             raise ValueError("invalid ROI identifier")
         if type(self.export_count) is not int or self.export_count<0:
             raise ValueError("invalid export count")
+        for value,limit in ((self.legacy_source,512),(self.legacy_name,2048),(self.legacy_kind,100)):
+            if not isinstance(value,str) or len(value)>limit:
+                raise ValueError("invalid legacy annotation")
+        if not isinstance(self.legacy_points,(tuple,list)) or len(self.legacy_points)>4096:
+            raise ValueError("invalid legacy vertices")
+        points=tuple(tuple(p) for p in self.legacy_points)
+        if any(len(p)!=2 or not all(isinstance(x,(int,float)) and math.isfinite(x) for x in p) for p in points):
+            raise ValueError("invalid legacy vertices")
+        object.__setattr__(self,"legacy_points",points)
     def corners(self):
         c,s=direction(self.angle)
         return tuple((self.cx+x*c-y*s,self.cy+x*s+y*c) for x,y in

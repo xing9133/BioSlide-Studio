@@ -530,3 +530,45 @@ def test_roi_annotation_restart_and_overlap(app,tmp_path):
         assert len(c.rois)==1
     finally:
         other.close()
+
+
+def test_legacy_history_preview_and_gate(app,tmp_path):
+    from PySide6.QtTest import QTest
+    from PySide6.QtCore import Qt,QSettings
+    from bioslide.legacy_annotations import read_caseviewer,merge_reviewed
+    from bioslide.roi import fixed_roi
+    settings=QSettings(str(tmp_path/"history.ini"),QSettings.Format.IniFormat)
+    path=tmp_path/"old.tif"
+    tifffile.imwrite(path,np.zeros((200,200),dtype=np.uint16),tile=(16,16))
+    xml=tmp_path/"old_Annotations.xml"
+    xml.write_text('<root><destination><annotations><annotation name="旧区" type="Rectangle"><p x="80" y="80"/><p x="120" y="80"/><p x="120" y="120"/><p x="80" y="120"/></annotation></annotations></destination></root>',encoding="utf-8")
+    w=MainWindow(settings=settings)
+    w.show()
+    app.processEvents()
+    try:
+        w.open_path(path)
+        c=w.canvas
+        assert not c.history_reviewed
+        assert "old_Annotations.xml" in w.roi_panel.history_note.text()
+        w.roi_panel.mode.setCurrentIndex(2)
+        w.roi_panel.width_box.setValue(20)
+        w.roi_panel.height_box.setValue(20)
+        QTest.mouseClick(c,Qt.MouseButton.LeftButton,pos=c.rect().center())
+        assert not c.rois
+        rr,issues=read_caseviewer(xml,c.reader.info)
+        assert not issues
+        w.roi_panel.show_preview(rr)
+        assert not c.rois and len(c.history_preview)==1
+        c.rois=merge_reviewed(c.rois,rr,c.reader.info)
+        w.cancel_history_preview()
+        c.rois_changed.emit()
+        with pytest.raises(ValueError,match="重叠"):
+            c.add_roi(fixed_roi(100,100,10,10,0,"pixels",c.reader.info))
+    finally:
+        w.close()
+    other=MainWindow(settings=settings)
+    try:
+        other.open_path(path)
+        assert other.canvas.rois[0].legacy_name=="旧区"
+    finally:
+        other.close()

@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
 from .cache import TileCache
 from .roi import ROI, fixed_roi, dragged_roi, fits, physical_size, overlaps
 from .roi_archive import archive_key, encode_archive, decode_archive, group_color
+from .legacy_annotations import candidates, read_caseviewer, merge_reviewed
 from dataclasses import replace
 import json
 from .roi_export import export_bundle
@@ -86,6 +87,8 @@ class SlideCanvas(QWidget):
         self.message=""
         self._drag=None
         self.rois=[]
+        self.history_preview=[]
+        self.history_reviewed=True
         self.next_group=""
         self.allow_overlap_once=False
         self.roi_mode='pan'
@@ -119,6 +122,7 @@ class SlideCanvas(QWidget):
         if self.reader is not None:
             self.reader.close()
         self.reader=reader
+        self.history_preview=[]
         self.rois=[]
         self.selected_roi=-1
         self.roi_start=self.roi_end=None
@@ -485,9 +489,15 @@ class SlideCanvas(QWidget):
     def draw_rois(self,p):
         for i,roi in enumerate(self.rois):
             points=[self.screen_at(QPointF(x,y)) for x,y in roi.corners()]
-            p.setPen(QPen(QColor(group_color(roi.group)),3 if i==self.selected_roi else 1))
+            p.setPen(QPen(QColor("#4d95ff" if roi.legacy_source else group_color(roi.group)),3 if i==self.selected_roi else 1))
             p.drawPolygon(QPolygonF(points))
-            p.drawText(points[0]+QPointF(3,-4),f"ROI {i+1} · {roi.group or '未分组'}"+(f" · {roi.label}" if roi.label else "")+(" ✓" if roi.export_count else ""))
+            p.drawText(points[0]+QPointF(3,-4),("历史保护区 · " if roi.legacy_source else "")+f"ROI {i+1} · {roi.group or '未分组'}"+(f" · {roi.label}" if roi.label else "")+(" ✓" if roi.export_count else ""))
+        for roi in self.history_preview:
+            p.setPen(QPen(QColor("#fbe35c"),2,Qt.PenStyle.DashLine))
+            p.drawPolygon(QPolygonF([self.screen_at(QPointF(x,y)) for x,y in roi.corners()]))
+            p.setPen(QPen(QColor("#4d95ff"),1))
+            p.drawPolygon(QPolygonF([self.screen_at(QPointF(x,y)) for x,y in roi.legacy_points]))
+            p.drawText(self.screen_at(QPointF(roi.cx,roi.cy)),"待核对 · "+roi.legacy_name[:80])
         if self.roi_start is not None and self.roi_end is not None:
             p.setPen(QPen(QColor("#ffd65a"),1,Qt.PenStyle.DashLine))
             p.drawRect(QRectF(self.roi_start,self.roi_end).normalized())
@@ -536,6 +546,8 @@ class SlideCanvas(QWidget):
     def mousePressEvent(self,event):
         if self.reader is not None and self.roi_mode!="pan" and event.button()==Qt.MouseButton.LeftButton:
             try:
+                if not self.history_reviewed:
+                    raise ValueError("历史标注状态未确认；请先在ROI面板核对历史区域")
                 if self.roi_mode=="free":
                     self.roi_start=event.position()
                     self.roi_end=event.position()
@@ -645,8 +657,8 @@ class Navigator(QWidget):
                     ((0,0),(c.width(),0),(c.width(),c.height()),(0,c.height()))]
             p.save()
             p.setClipRect(target)
-            for roi in c.rois:
-                p.setPen(QPen(QColor(group_color(roi.group)),1))
+            for roi in c.rois+c.history_preview:
+                p.setPen(QPen(QColor("#4d95ff" if roi.legacy_source else group_color(roi.group)),1))
                 p.drawPolygon(QPolygonF([self.to_nav(QPointF(x,y)) for x,y in roi.corners()]))
             p.setPen(QPen(QColor("#ffd65a"),2))
             p.drawPolygon(QPolygonF(points))
@@ -961,6 +973,10 @@ class BrightfieldPanel(QWidget):
 class ROIPanel(QWidget):
     """Source-coordinate rectangle management and export."""
     export_requested=Signal()
+    history_import=Signal()
+    history_accept=Signal()
+    history_cancel=Signal()
+    history_ack=Signal()
     def __init__(self,canvas):
         super().__init__()
         self.canvas=canvas
@@ -1000,6 +1016,27 @@ class ROIPanel(QWidget):
         self.archive_note=QLabel("已打开文件的ROI自动保存至本机")
         self.archive_note.setWordWrap(True)
         layout.addWidget(self.archive_note)
+        self.history_note=QLabel("历史标注状态未知")
+        self.history_note.setWordWrap(True)
+        self.history_note.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.history_note)
+        history=QPushButton("导入历史标注（XML）…")
+        history.clicked.connect(self.history_import.emit)
+        layout.addWidget(history)
+        self.history_pick=QComboBox()
+        self.history_pick.currentIndexChanged.connect(self.focus_preview)
+        layout.addWidget(self.history_pick)
+        hr=QHBoxLayout()
+        accept=QPushButton("确认导入")
+        accept.clicked.connect(self.history_accept.emit)
+        cancel=QPushButton("取消预览")
+        cancel.clicked.connect(self.history_cancel.emit)
+        hr.addWidget(accept)
+        hr.addWidget(cancel)
+        layout.addLayout(hr)
+        ack=QPushButton("确认历史状态 / 继续裁剪")
+        ack.clicked.connect(self.history_ack.emit)
+        layout.addWidget(ack)
         self.items=QListWidget()
         self.items.currentRowChanged.connect(self.select_roi)
         self.items.itemActivated.connect(lambda item:canvas.focus_roi(self.items.row(item)))
@@ -1008,7 +1045,7 @@ class ROIPanel(QWidget):
         locate=QPushButton("定位")
         locate.clicked.connect(lambda:canvas.focus_roi(self.items.currentRow()))
         remove=QPushButton("删除")
-        remove.clicked.connect(lambda:canvas.delete_roi(self.items.currentRow()))
+        remove.clicked.connect(self.delete_selected)
         edit=QPushButton("标注")
         edit.clicked.connect(self.edit_selected)
         row.addWidget(locate)
@@ -1033,6 +1070,33 @@ class ROIPanel(QWidget):
         for box in (self.width_box,self.height_box,self.angle_box):
             box.setEnabled(fixed)
         self.canvas.configure_roi(mode,self.width_box.value(),self.height_box.value(),self.angle_box.value())
+
+    def delete_selected(self):
+        i=self.items.currentRow()
+        if not 0<=i<len(self.canvas.rois):
+            return
+        if self.canvas.rois[i].legacy_source:
+            if QMessageBox.question(self,"删除历史保护区","删除后此区域不再参与防重复，确定删除？")!=QMessageBox.StandardButton.Yes:
+                return
+            self.canvas.history_reviewed=False
+            self.history_note.setText("历史保护区已修改；请重新确认历史状态")
+        self.canvas.delete_roi(i)
+
+    def focus_preview(self,index):
+        if 0<=index<len(self.canvas.history_preview):
+            r=self.canvas.history_preview[index]
+            self.canvas.center=QPointF(r.cx,r.cy)
+            self.canvas.refresh()
+
+    def show_preview(self,rois):
+        self.canvas.history_preview=list(rois)
+        self.history_pick.blockSignals(True)
+        self.history_pick.clear()
+        self.history_pick.addItems([f"{i+1}: {r.legacy_name[:80]} ({r.width}×{r.height})" for i,r in enumerate(rois)])
+        self.history_pick.blockSignals(False)
+        self.focus_preview(0)
+        self.canvas.update()
+        self.canvas.changed.emit()
 
     def edit_selected(self):
         index=self.items.currentRow()
@@ -1059,7 +1123,7 @@ class ROIPanel(QWidget):
         if self.canvas.reader is not None and 0<=index<len(self.canvas.rois):
             r=self.canvas.rois[index]
             size=physical_size(r,self.canvas.reader.info)
-            self.detail.setText(f"组别：{r.group or '未分组'} · {r.label or '未命名'}\n已导出 {r.export_count} 次\n备注：{r.note}\n中心 ({r.cx:.2f}, {r.cy:.2f}) px\n{r.width} × {r.height} px · {r.angle:g}°"+(
+            self.detail.setText((f"历史原文：{r.legacy_name}\n来源：{r.legacy_source}\n" if r.legacy_source else "")+f"组别：{r.group or '未分组'} · {r.label or '未命名'}\n已导出 {r.export_count} 次\n备注：{r.note}\n中心 ({r.cx:.2f}, {r.cy:.2f}) px\n{r.width} × {r.height} px · {r.angle:g}°"+(
                 f"\n{size[0]:.3f} × {size[1]:.3f} μm" if size else "\n无物理校准"))
         else:
             self.detail.clear()
@@ -1068,7 +1132,7 @@ class ROIPanel(QWidget):
         self.items.blockSignals(True)
         self.items.clear()
         for i,r in enumerate(self.canvas.rois):
-            item=QListWidgetItem(f"ROI {i+1} · {r.group or '未分组'} · {r.label or ''} · {r.width}×{r.height}"+(" ✓" if r.export_count else ""))
+            item=QListWidgetItem(("历史 · " if r.legacy_source else "")+f"ROI {i+1} · {r.group or '未分组'} · {r.label or ''} · {r.width}×{r.height}"+(" ✓" if r.export_count else ""))
             item.setToolTip(f"组别颜色 {group_color(r.group)} · {r.uid}")
             self.items.addItem(item)
         self.items.setCurrentRow(self.canvas.selected_roi)
@@ -1185,6 +1249,11 @@ class MainWindow(QMainWindow):
         self.tabifyDockWidget(fdock,bdock)
         self.roi_panel=ROIPanel(self.canvas)
         self.roi_panel.export_requested.connect(self.export_roi)
+        self.roi_panel.history_import.connect(self.import_history)
+        self.roi_panel.history_accept.connect(self.confirm_history_import)
+        self.roi_panel.history_cancel.connect(self.cancel_history_preview)
+        self.roi_panel.history_ack.connect(self.ack_history)
+        self.history_issues=[]
         self.canvas.rois_changed.connect(self.save_roi_annotations)
         self.canvas.roi_notice.connect(lambda msg:self.roi_panel.archive_note.setText(msg))
         rdock=QDockWidget("ROI 裁剪",self)
@@ -1212,6 +1281,91 @@ class MainWindow(QMainWindow):
             action=color_menu.addAction(title)
             action.triggered.connect(callback)
 
+    def scan_history(self,path):
+        c=self.canvas
+        self.history_issues=[]
+        self.roi_panel.show_preview([])
+        c.history_reviewed=path is None
+        if path is None:
+            self.roi_panel.history_note.setText("演示数据")
+            return
+        try:
+            found=candidates(path)
+            message=("发现可能的配套标注："+", ".join(p.name for p in found[:8]) if found else
+                     "未发现已知命名的配套文件，不代表从未标注。")
+            self.roi_panel.history_note.setText(message+"\n请导入历史XML或明确确认历史状态后再新增ROI。")
+        except OSError as exc:
+            self.roi_panel.history_note.setText("配套文件搜索失败："+str(exc))
+
+    def import_history(self):
+        if self.canvas.reader is None or not self._roi_archive_valid:
+            return
+        path,_=QFileDialog.getOpenFileName(self,"选择3DHISTECH导出的标注XML",
+                  str(Path(self.source).parent),"Annotation XML (*.xml)")
+        if not path:
+            return
+        dialog=QDialog(self)
+        dialog.setWindowTitle("历史标注坐标预览")
+        form=QFormLayout(dialog)
+        hint=QLabel("默认按原图Level 0像素坐标。仅在已知转换关系时修改比例和偏移；可使用负比例表示轴翻转。")
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        fields=[]
+        for title,value in (("X比例","1"),("Y比例","1"),("X偏移（px）","0"),("Y偏移（px）","0")):
+            box=QLineEdit(value)
+            form.addRow(title,box)
+            fields.append(box)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:
+            return
+        self.cancel_history_preview()
+        self.canvas.history_reviewed=False
+        try:
+            sx,sy,dx,dy=map(lambda b:float(b.text()),fields)
+            rois,issues=read_caseviewer(path,self.canvas.reader.info,sx=sx,sy=sy,dx=dx,dy=dy)
+            self.history_issues=issues
+            self.roi_panel.show_preview(rois)
+            self.roi_panel.history_note.setText(f"待核对 {len(rois)} 项；未恢复 {len(issues)} 项。黄色虚线是保护外接框，蓝线为导入顶点。\n"+"\n".join(issues[:8]))
+        except Exception as exc:
+            self.roi_panel.history_note.setText("导入失败，未改变原标注："+str(exc))
+
+    def cancel_history_preview(self):
+        self.roi_panel.show_preview([])
+        self.history_issues=[]
+
+    def confirm_history_import(self):
+        c=self.canvas
+        if c.reader is None or not c.history_preview or not self._roi_archive_valid:
+            return
+        message="请确认已将预览位置与原软件逐一核对（包括场景、比例、偏移和边界）。历史保护区不是可直接导出的原始ROI。"
+        if self.history_issues:
+            message+=f" 尚有 {len(self.history_issues)} 项未恢复，导入后仍需单独确认历史状态。"
+        if QMessageBox.question(self,"确认历史坐标",message)!=QMessageBox.StandardButton.Yes:
+            return
+        try:
+            c.rois=merge_reviewed(c.rois,c.history_preview,c.reader.info)
+        except ValueError as exc:
+            QMessageBox.warning(self,"未导入",str(exc))
+            return
+        partial=bool(self.history_issues)
+        self.cancel_history_preview()
+        # Other annotation sources may still exist, even after a valid import.
+        c.history_reviewed=False
+        c.rois_changed.emit()
+        self.roi_panel.history_note.setText("历史保护区已归档。"+("仍有未恢复项。" if partial else "")+" 请确认历史状态后继续裁剪。")
+
+    def ack_history(self):
+        c=self.canvas
+        if c.reader is None or not self._roi_archive_valid or c.history_preview:
+            return
+        if QMessageBox.question(self,"确认历史状态",
+            "是否已核对所有旧标注，或确认此切片没有需要保护的历史区域？未导入的标注无法参与防重复。确认后仅本次打开允许新增ROI。") == QMessageBox.StandardButton.Yes:
+            c.history_reviewed=True
+            self.roi_panel.history_note.setText("历史状态已由用户确认（本次打开有效）")
+
     def export_roi(self):
         c=self.canvas
         i=c.selected_roi
@@ -1219,6 +1373,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("请先选中ROI",4000)
             return
         roi=c.rois[i]
+        if roi.legacy_source:
+            self.statusBar().showMessage("历史保护区不能直接作为新ROI导出",6000)
+            return
         dialog=QDialog(self)
         dialog.setWindowTitle("高清ROI导出")
         form=QFormLayout(dialog)
@@ -1563,6 +1720,7 @@ class MainWindow(QMainWindow):
             self._restoring_rois=False
         self.roi_panel.mode.setCurrentIndex(0)
         self.roi_panel.apply()
+        self.scan_history(path_key)
         state=self.states.get(path_key) or self.saved_view(path_key,reader)
         if state is not None:
             try:
