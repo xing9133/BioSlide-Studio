@@ -19,7 +19,8 @@ from .legacy_annotations import candidates, read_caseviewer, merge_reviewed
 from .annotation_exchange import export_geojson, read_geojson, export_portable, read_portable, merge_portable, decode_geojson
 from dataclasses import replace
 import json
-from .roi_export import export_bundle,export_batch,channel_aliases
+from .roi_export import export_bundle,export_batch,channel_aliases,ExportCancelled
+from .modal_task import run_modal_task
 from .analysis_bridge import ENGINES,prepare_handoff,verify_handoff
 from . import result_registry
 from . import measurements as measure
@@ -1690,12 +1691,16 @@ class MainWindow(QMainWindow):
         opts=dict(source=self.active_path,expected_source=self._measurement_source,channels=c.channels,
                   styles=c.fluorescence,brightfield=c.brightfield,max_side=int(size.currentText()),
                   overview_bar=ob,detail_bar=db,scale=scale.isChecked())
-        c.external_read=True;c.timer.stop();c.wait_for_read()
+        import threading
+        cancel=threading.Event()
+        c.external_read=True;c.timer.stop()
         try:
-            self.ssi_task(lambda:export_overview(reader,selected,target,**opts),"正在导出全景和局部展示图…")
+            c.wait_for_read()
+            run_modal_task(self,lambda:export_overview(reader,selected,target,cancel=cancel,**opts),"正在导出全景和局部展示图…",cancel=cancel)
             if not self.record_published_rois(selected,target):return
             if QMessageBox.question(self,"全景组图已保存","在image-layout打开assay-matrix.json。是否打开目录？")==QMessageBox.StandardButton.Yes:
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        except ExportCancelled:self.statusBar().showMessage("全景导出已取消；没有发布新图片",6000)
         except Exception as exc:QMessageBox.warning(self,"导出未完成",str(exc))
         finally:c.external_read=False;c.refresh();self.navigator.rebuild()
 
@@ -1799,26 +1804,17 @@ class MainWindow(QMainWindow):
         target=Path(parent)/("BioSlide_multi_"+uuid4().hex[:12])
         cancel=threading.Event();done=[0,0]
         def report(n,total):done[:]=[n,total]
-        c=self.canvas;c.external_read=True;c.timer.stop();c.wait_for_read()
-        pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix="bioslide-multi-export")
-        future=pool.submit(run_batch,list(jobs.values()),target,jar=self.jar,native=native.isChecked(),
-                           scale=scale.isChecked(),labels=labels.isChecked(),cancel=cancel,progress=report)
-        progress=QDialog(self);progress.setWindowTitle("跨切片导出")
-        form=QVBoxLayout(progress);note=QLabel("准备导出…");form.addWidget(note)
-        stop=QPushButton("取消");form.addWidget(stop)
-        def request_cancel():
-            cancel.set();stop.setEnabled(False);note.setText("取消中…")
-        stop.clicked.connect(request_cancel)
-        timer=QTimer(progress)
-        def poll():
-            if future.done():progress.accept()
-            elif not cancel.is_set():note.setText(f"已处理 {done[0]}/{len(selected)} 个ROI")
-        timer.timeout.connect(poll);timer.start(100)
+        c=self.canvas
+        native_value,scale_value,labels_value=native.isChecked(),scale.isChecked(),labels.isChecked()
+        jar=self.jar
+        c.external_read=True;c.timer.stop()
         published=False
         try:
-            progress.exec()
-            if not future.done():cancel.set()
-            updates,summary=future.result();published=True
+            c.wait_for_read()
+            updates,summary=run_modal_task(self,lambda:run_batch(list(jobs.values()),target,
+                jar=jar,native=native_value,scale=scale_value,labels=labels_value,cancel=cancel,progress=report),
+                "准备跨切片导出…",cancel=cancel,progress=lambda:f"已处理 {done[0]}/{len(selected)} 个ROI")
+            published=True
             # Recheck every archive before any counter updates.
             for row in updates:assert_current(row["before"])
             for row in updates:
@@ -1832,10 +1828,12 @@ class MainWindow(QMainWindow):
             if self.settings.status()!=QSettings.Status.NoError:raise OSError("计数保存失败")
             c.rois_changed.emit();c.update()
             QMessageBox.information(self,"导出完成",f"{summary['slide_count']} 张切片，{summary['roi_count']} 个ROI。\n{target}")
+        except ExportCancelled:
+            self.statusBar().showMessage("批量导出已取消；没有发布新图片",6000)
         except Exception as exc:
             QMessageBox.warning(self,"输出已保存但计数需核对" if published else "批量导出未完成",str(exc)+(f"\n输出：{target}" if published else ""))
         finally:
-            timer.stop();pool.shutdown(wait=True);c.external_read=False;c.refresh();self.navigator.rebuild()
+            c.external_read=False;c.refresh();self.navigator.rebuild()
 
     def project_entries(self):
         self.save_active_view()
@@ -2037,26 +2035,7 @@ class MainWindow(QMainWindow):
             return None
 
     def ssi_task(self,fn,message="正在执行本机SSI操作；请勿同时编辑原切片。"):
-        # Modal worker; no UI callbacks or native reader access on the worker.
-        # Escape/close cannot release ownership while the task is still running.
-        from PySide6.QtWidgets import QProgressDialog
-        progress=QProgressDialog(message,"",0,0,self)
-        progress.setCancelButton(None)
-        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
-        progress.setMinimumDuration(0)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix="bioslide-ssi")
-        future=pool.submit(fn)
-        timer=QTimer(progress)
-        timer.timeout.connect(lambda:progress.accept() if future.done() else None)
-        timer.start(80)
-        try:
-            progress.exec()
-            return future.result()
-        finally:
-            timer.stop()
-            pool.shutdown(wait=True)
+        return run_modal_task(self,fn,message)
 
     def relocate_crop(self):
         from .relocate import load_query,find_candidates
@@ -2611,12 +2590,14 @@ class MainWindow(QMainWindow):
         if not self.export_preflight():return
         expected=self._measurement_source
         reader=c.reader
+        import threading
+        cancel=threading.Event()
         c.external_read=True
         c.timer.stop()
-        c.wait_for_read()
         try:
-            self.ssi_task(lambda:prepare_handoff(reader,selected,target,source=source,engine=engine,mode=input_mode,aliases=aliases,expected_source=expected),
-                          "正在提取分析用原始ROI；不会运行算法或修改源文件。")
+            c.wait_for_read()
+            run_modal_task(self,lambda:prepare_handoff(reader,selected,target,source=source,engine=engine,mode=input_mode,aliases=aliases,expected_source=expected,cancel=cancel),
+                          "正在提取分析用原始ROI；不会运行算法或修改源文件。",cancel=cancel)
             self.export_aliases[key]=aliases
             if not self.record_published_rois(selected,target):return
             result=QMessageBox.question(self,"交接包已生成",
@@ -2625,6 +2606,8 @@ class MainWindow(QMainWindow):
                 self.start_analysis_receiver(engine,target)
             else:
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        except ExportCancelled:
+            self.statusBar().showMessage("交接已取消；没有发布新交接包",6000)
         except Exception as exc:
             QMessageBox.warning(self,"交接未完成",str(exc))
         finally:
@@ -2694,7 +2677,14 @@ class MainWindow(QMainWindow):
         return True
 
     def record_published_rois(self,rois,target):
-        for roi in rois:self.canvas.mark_exported(roi.uid)
+        c=self.canvas
+        ids={r.uid for r in rois}
+        if not ids<= {r.uid for r in c.rois}:
+            QMessageBox.warning(self,"输出已保存但计数需核对",f"文件已经导出：{target}；ROI记录已变化，请核对清单。")
+            return False
+        c.rois=[replace(r,export_count=r.export_count+1) if r.uid in ids else r for r in c.rois]
+        c.rois_changed.emit()
+        c.update()
         if not self._roi_archive_valid:
             QMessageBox.warning(self,"输出已保存但计数需核对",f"文件已经导出：{target}；本机ROI计数保存失败，请保留导出清单并核对。")
             return False
@@ -2779,45 +2769,23 @@ class MainWindow(QMainWindow):
         options=dict(source=self.source,expected_source=self._measurement_source,native=native.isChecked(),display=display.isChecked(),fmt=fmt.currentText().lower(),
              scale=scale.isChecked(),labels=labels.isChecked(),bigtiff=big.isChecked(),styles=c.fluorescence,
              brightfield=c.brightfield,channels=c.channels,cancel=cancel,aliases=aliases)
+        reader=c.reader
         c.external_read=True
         c.timer.stop()
-        c.wait_for_read()
-        if c._executor is None:
-            c._executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="bioslide-decode")
-        future=(c._executor.submit(export_batch,c.reader,rois,target,progress=progress_update,**options)
-                if batch else c._executor.submit(export_bundle,c.reader,rois[0],target,**options))
-        progress=QDialog(self)
-        progress.setWindowTitle("正在导出ROI")
-        progress.setWindowFlag(Qt.WindowType.WindowCloseButtonHint,False)
-        layout=QVBoxLayout(progress)
-        note=QLabel(f"正在导出 0/{len(rois)}；不会修改原文件。")
-        layout.addWidget(note)
-        stop=QPushButton("取消")
-        layout.addWidget(stop)
-        def request_cancel():
-            cancel.set()
-            stop.setEnabled(False)
-            note.setText("取消中；等待当前读取结束…")
-        stop.clicked.connect(request_cancel)
-        timer=QTimer(progress)
-        def poll():
-            if future.done():
-                progress.accept()
-            elif not cancel.is_set():
-                note.setText(f"正在导出 {completed[0]}/{len(rois)}；不会修改原文件。")
-        timer.timeout.connect(poll)
-        timer.start(50)
         try:
-            progress.exec()
-            if not future.done():
-                cancel.set()
-            future.result()
+            c.wait_for_read()
+            def work():
+                if batch:return export_batch(reader,rois,target,progress=progress_update,**options)
+                return export_bundle(reader,rois[0],target,**options)
+            run_modal_task(self,work,"正在导出ROI；不会修改原文件。",cancel=cancel,
+                           progress=lambda:f"正在导出 {completed[0]}/{len(rois)} 个ROI")
             if self.record_published_rois(rois,target):
                 QMessageBox.information(self,"导出完成",str(target))
+        except ExportCancelled:
+            self.statusBar().showMessage("导出已取消；没有发布新图片",6000)
         except Exception as exc:
             QMessageBox.warning(self,"导出未完成",str(exc))
         finally:
-            timer.stop()
             c.external_read=False
             c.refresh()
             self.navigator.rebuild()
@@ -3170,6 +3138,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("未应用调色方案："+recipe_error,8000)
 
     def demo(self):
+        if self.canvas.external_read:return
         self.attach(SyntheticReader(width=4096,height=3072),"合成数据（非真实组织）")
 
     def apply_brightfield(self,style):
@@ -3250,6 +3219,8 @@ class MainWindow(QMainWindow):
         return accepted
 
     def open_path(self,path):
+        if self.canvas.external_read:
+            self.statusBar().showMessage("正在读取或导出，请先完成当前操作",5000);return
         try:
             path=str(Path(path).resolve())
             if path==self.active_path:
@@ -3338,6 +3309,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self,"无法读取文件夹",str(exc))
 
     def closeEvent(self,event):
+        if self.canvas.external_read:
+            event.ignore()
+            self.statusBar().showMessage("请先完成或取消当前读取操作",5000);return
         self.recovery_timer.stop()
         self.autosave_project(closing=True)
         self.save_active_view()

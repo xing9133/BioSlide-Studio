@@ -17,9 +17,13 @@ from .roi_archive import source_signature
 TILE=256
 DISPLAY_MAX_PIXELS=16_000_000
 
+class ExportCancelled(RuntimeError):
+    """Cooperative cancellation before publication."""
+
+
 def check_cancel(cancel):
     if cancel is not None and cancel.is_set():
-        raise RuntimeError("导出已取消")
+        raise ExportCancelled("导出已取消")
 
 def verify_source(source,reader,expected):
     if expected is not None and source_signature(source,reader)!=expected:

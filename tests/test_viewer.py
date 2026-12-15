@@ -960,3 +960,58 @@ def test_external_roi_archive_change_not_overwritten(app,tmp_path):
         other.sync()
         assert other.value(key)==external
     finally:w.close()
+
+
+def test_modal_cancel_remains_responsive(app):
+    import threading
+    from PySide6.QtCore import QTimer
+    from bioslide.modal_task import run_modal_task,TaskDialog
+    from bioslide.roi_export import check_cancel,ExportCancelled
+    cancel=threading.Event();release=threading.Event();observed=[]
+    def work():
+        if not release.wait(5):raise AssertionError("UI timer could not run")
+        check_cancel(cancel)
+    def request():
+        dlg=app.activeModalWidget()
+        observed.append(isinstance(dlg,TaskDialog))
+        if isinstance(dlg,TaskDialog):
+            dlg.reject()
+            observed.append(cancel.is_set() and dlg.isVisible())
+        QTimer.singleShot(100,release.set)
+    QTimer.singleShot(100,request)
+    with pytest.raises(ExportCancelled):
+        run_modal_task(None,work,"fixture",cancel=cancel)
+    assert observed==[True,True]
+
+def test_modal_late_success_not_misreported(app):
+    import threading
+    from PySide6.QtCore import QTimer
+    from bioslide.modal_task import run_modal_task,TaskDialog
+    cancel=threading.Event();release=threading.Event()
+    def work():
+        if not release.wait(5):raise AssertionError("UI timer could not run")
+        return "published"
+    def request():
+        dlg=app.activeModalWidget()
+        if isinstance(dlg,TaskDialog):dlg.close()
+        QTimer.singleShot(100,release.set)
+    QTimer.singleShot(100,request)
+    assert run_modal_task(None,work,"fixture",cancel=cancel)=="published"
+    assert cancel.is_set()
+
+def test_reader_operation_blocks_switch_and_close(app,tmp_path):
+    from PySide6.QtCore import QSettings
+    w=MainWindow(settings=QSettings(str(tmp_path/"prefs.ini"),QSettings.Format.IniFormat))
+    w.show()
+    try:
+        w.demo();drain(w.canvas)
+        c=w.canvas;original=c.reader;c.external_read=True
+        w.demo()
+        w.open_path(tmp_path/"absent.tif")
+        assert c.reader is original
+        assert not w.close()
+        assert not original._closed
+        c.external_read=False
+        c.refresh();drain(c)
+    finally:
+        w.canvas.external_read=False;w.close()
