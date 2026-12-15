@@ -2,24 +2,24 @@
 
 科研数字切片工作站 / Research whole-slide imaging workstation
 
-**0.2.3-dev0 — reader prototype, not a validated release.**
+**0.3.0-dev0 — desktop viewer prototype, not a validated release.**
 CPU-first, offline-first, source-preserving. Research only, not clinical diagnosis.
+Stage 2.6 metadata and viewport geometry tests passed. Real VSI and SVS fixture
+jobs passed previously; real XLEF verification remains pending.
+New PySide6 GUI and offscreen tests submitted; no installer.
 
-Stage 1 and Java integration passed CI. Real VSI and SVS fixture jobs passed
-(run 49463127664). New chunked TIFF/BigTIFF pyramid adapter and unified suffix
-dispatch passed CI. Metadata and viewport geometry additions pending CI. XLEF real sample verification remains pending.
-No GUI or installer.
+    python -m pip install -e ".[gui,tiled,openslide]"
+    python -m bioslide.viewer
 
-    python -m pip install -e ".[test,tiled]"
-    python -m pytest -q
-    python -m bioslide path/to/example.tif
+For vendor microscopy formats install the optional bioformats extra and obtain
+Java and Bio-Formats JAR separately. See [Stage 3](docs/STAGE3.md).
 
 - [Roadmap](docs/ROADMAP.md)
 - [Stage 1](docs/STAGE1.md)
 - [Java backend](docs/STAGE2.md)
 - [Real vendor samples](docs/VENDOR-SAMPLES.md)
-- [Chunked TIFF and unified dispatch](docs/STAGE2-TIFF.md)
+- [Chunked TIFF](docs/STAGE2-TIFF.md)
 - [Metadata and viewport geometry](docs/STAGE2-METADATA.md)
 
-Final license pending dependency review. Public visibility does not itself grant
-reuse rights. Never upload unpublished or identifiable clinical data.
+Final license pending dependency review. Public visibility does not grant reuse
+rights. Never upload unpublished or identifiable clinical data.
