@@ -1434,6 +1434,8 @@ class MainWindow(QMainWindow):
         figure_menu=self.menuBar().addMenu("科研组图")
         action=figure_menu.addAction("生成 image-layout 矩阵工程…")
         action.triggered.connect(self.export_image_layout)
+        action=figure_menu.addAction("全景 + ROI定位框 + 局部图…")
+        action.triggered.connect(self.export_overview_figure)
         color_menu=self.menuBar().addMenu("调色方案")
         for title,callback in (("保存当前方案",self.export_recipe),("导入并应用方案",self.import_recipe),
                                ("同步至列表内切片",self.sync_batch),("清除待同步任务",self.clear_batch)):
@@ -1521,6 +1523,62 @@ class MainWindow(QMainWindow):
         if path:
             try:measure.write_csv(path,c.measurements,c.reader.info,self.source)
             except Exception as exc:QMessageBox.warning(self,"测量未导出",str(exc))
+
+    def export_overview_figure(self):
+        from .overview_export import export_overview
+        c=self.canvas
+        if c.reader is None or self.active_path is None or not self._roi_archive_valid or not c.history_reviewed:
+            QMessageBox.warning(self,"不能导出","请先打开切片并核对历史标注及归档。");return
+        eligible=[r for r in c.rois if not r.legacy_source]
+        if not eligible:return
+        dialog=QDialog(self);dialog.setWindowTitle("全景及局部图 · image-layout")
+        layout=QVBoxLayout(dialog)
+        note=QLabel("手动选择1–8个ROI；全景以原始切片方向显示。保留当前显示参数，分别计算比例尺，输出不遮盖组织的独立比例尺底边。")
+        note.setWordWrap(True);layout.addWidget(note)
+        items=QListWidget();layout.addWidget(items)
+        for r in eligible:
+            item=QListWidgetItem(f"{r.group} · {r.label or r.uid[:8]} · {r.width}×{r.height} · 已导出{r.export_count}次")
+            item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked);items.addItem(item)
+        form=QFormLayout();layout.addLayout(form)
+        size=QComboBox();size.addItems(["1200","2000","3200"]);size.setCurrentText("2000")
+        form.addRow("全景最长边（px，上限）",size)
+        scale=QCheckBox("添加物理比例尺（推荐）");scale.setChecked(True);form.addRow(scale)
+        overview=QLineEdit();overview.setPlaceholderText("留空自动，例如1000表示1 mm")
+        detail=QLineEdit();detail.setPlaceholderText("留空自动，例如50")
+        form.addRow("全景标尺长度（μm）",overview);form.addRow("局部标尺长度（μm）",detail)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);layout.addWidget(buttons)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return
+        selected=tuple(r for i,r in enumerate(eligible) if items.item(i).checkState()==Qt.CheckState.Checked)
+        if not 1<=len(selected)<=8:
+            QMessageBox.warning(self,"选择范围","请选择1–8个ROI");return
+        if any(r.export_count for r in selected) and QMessageBox.question(self,"再次导出","包含已导出区域，确认用于组图的再次导出？")!=QMessageBox.StandardButton.Yes:return
+        try:
+            ob=float(overview.text()) if overview.text().strip() else None
+            db=float(detail.text()) if detail.text().strip() else None
+            if scale.isChecked() and (c.reader.info.pixel_size_x_um is None or c.reader.info.pixel_size_y_um is None):
+                if ob is not None or db is not None:raise ValueError("没有可信校准，不能指定物理长度")
+                if QMessageBox.question(self,"缺少物理校准","该切片无法生成可靠比例尺。是否继续导出无标尺图？")!=QMessageBox.StandardButton.Yes:return
+        except ValueError as exc:QMessageBox.warning(self,"比例尺参数错误",str(exc));return
+        parent=QFileDialog.getExistingDirectory(self,"选择全景组图保存目录")
+        if not parent:return
+        from uuid import uuid4
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        target=Path(parent)/("overview_"+uuid4().hex[:12])
+        reader=c.reader
+        opts=dict(source=self.active_path,expected_source=self._measurement_source,channels=c.channels,
+                  styles=c.fluorescence,brightfield=c.brightfield,max_side=int(size.currentText()),
+                  overview_bar=ob,detail_bar=db,scale=scale.isChecked())
+        c.external_read=True;c.timer.stop();c.wait_for_read()
+        try:
+            self.ssi_task(lambda:export_overview(reader,selected,target,**opts),"正在导出全景和局部展示图…")
+            for r in selected:c.mark_exported(r.uid)
+            if QMessageBox.question(self,"全景组图已保存","在image-layout打开assay-matrix.json。是否打开目录？")==QMessageBox.StandardButton.Yes:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        except Exception as exc:QMessageBox.warning(self,"导出未完成",str(exc))
+        finally:c.external_read=False;c.refresh();self.navigator.rebuild()
 
     def export_image_layout(self):
         from .image_layout_bridge import list_bundles,inspect_bundle,row_label,build_project
