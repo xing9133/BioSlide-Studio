@@ -136,3 +136,30 @@ def test_multi_file_state(app,tmp_path):
     assert w.angle_box.value()==31
     drain(c)
     w.close()
+
+
+def test_flip_navigation_and_scale(app):
+    from PySide6.QtTest import QTest
+    from PySide6.QtCore import Qt
+    w=MainWindow()
+    w.show()
+    app.processEvents()
+    w.demo()
+    c=w.canvas
+    c.set_angle(37)
+    c.toggle_flip("x")
+    c.toggle_flip("y")
+    p=QPointF(140,95)
+    image=c.image_at(p)
+    assert (c.screen_at(image)-p).manhattanLength()<1e-7
+    c.zoom_at(1.5,p)
+    assert (c.image_at(p)-image).manhattanLength()<1e-7
+    assert w.navigator.image is not None
+    target=w.navigator.target()
+    QTest.mouseClick(w.navigator,Qt.MouseButton.LeftButton,pos=target.center().toPoint())
+    assert c.center.x()==pytest.approx(2048,abs=4096/max(1,target.width())*2)
+    assert c.center.y()==pytest.approx(1536,abs=3072/max(1,target.height())*2)
+    c.reset_orientation()
+    assert not c.flip_x and not c.flip_y and c.angle==0
+    drain(c)
+    w.close()

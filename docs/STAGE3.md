@@ -41,3 +41,6 @@ Arbitrary angle rotation via numeric control, inverse coordinate transform for
 pan/zoom and visible tile bounds. View rotation only; original pixels unchanged.
 Navigator thumbnail, flipping, native export, asynchronous decoding and scale
 bar still pending. No physical desktop acceptance or EXE build.
+
+## 0.3.2 update
+0.3.1 all CI passed (49465684829 and related runs). New flips, orientation reset, physical scale bar with anisotropic X/Y and rotation, percent zoom input, source-coordinate navigator and click-to-center. Overview is read only if last pyramid level is <=1024 in each axis and <=8 MiB selected native output; otherwise geometry-only navigation, explicitly labeled. This is not yet a general large-image thumbnail solution. Native zoom accounts for device DPI; optical objective magnification input still pending. No cross-restart state, background workers or XLEF validation. New CI pending. No EXE.

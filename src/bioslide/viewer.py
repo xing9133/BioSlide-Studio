@@ -7,11 +7,12 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QImage, QPainter
+from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPolygonF, QPen
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
     QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox)
 from .cache import TileCache
-from .reader import SyntheticReader
+from .reader import SyntheticReader, Region
+from .geometry import scale_bar
 from .tiles import choose_level, visible_tiles
 from .open_slide import open_slide, select_backend, BIOFORMATS, OPENSLIDE, TIFF
 
@@ -45,6 +46,8 @@ class SlideCanvas(QWidget):
         self.reader=None
         self.center=QPointF()
         self.angle=0.0
+        self.flip_x=False
+        self.flip_y=False
         self.zoom=1.0  # logical screen pixels per level-zero pixel
         self.channels=(0,)
         self.level=0
@@ -67,6 +70,8 @@ class SlideCanvas(QWidget):
         self.reader=reader
         self.channels=(0,)
         self.angle=0.0
+        self.flip_x=False
+        self.flip_y=False
         if reader is not None:
             names=tuple(x.lower() for x in reader.info.channels)
             if names[:3]==("red","green","blue"):
@@ -83,6 +88,25 @@ class SlideCanvas(QWidget):
         c,s=math.cos(rad),math.sin(rad)
         return QPointF(c*p.x()-s*p.y(),s*p.x()+c*p.y())
 
+    def mirror(self,p):
+        return QPointF(-p.x() if self.flip_x else p.x(),-p.y() if self.flip_y else p.y())
+
+    def inverse_vector(self,p):
+        return self.mirror(self.rotate(p,-self.angle))
+
+    def toggle_flip(self,axis):
+        if axis=="x":
+            self.flip_x=not self.flip_x
+        elif axis=="y":
+            self.flip_y=not self.flip_y
+        else:
+            raise ValueError("unknown flip axis")
+        self.refresh()
+
+    def reset_orientation(self):
+        self.flip_x=self.flip_y=False
+        self.set_angle(0)
+
     def bounds(self):
         corners=[self.image_at(QPointF(x,y)) for x,y in
                  ((0,0),(self.width(),0),(0,self.height()),(self.width(),self.height()))]
@@ -91,10 +115,10 @@ class SlideCanvas(QWidget):
 
     def image_at(self,p):
         offset=p-QPointF(self.width()/2,self.height()/2)
-        return self.center+self.rotate(offset/self.zoom,-self.angle)
+        return self.center+self.inverse_vector(offset/self.zoom)
 
     def screen_at(self,p):
-        return self.rotate(p-self.center,self.angle)*self.zoom+QPointF(self.width()/2,self.height()/2)
+        return self.rotate(self.mirror(p-self.center),self.angle)*self.zoom+QPointF(self.width()/2,self.height()/2)
 
     def set_angle(self,angle):
         if not math.isfinite(angle):
@@ -103,10 +127,10 @@ class SlideCanvas(QWidget):
         self.refresh()
 
     def view_state(self):
-        return (QPointF(self.center),self.zoom,self.angle,self.channels)
+        return (QPointF(self.center),self.zoom,self.angle,self.channels,self.flip_x,self.flip_y)
 
     def restore_state(self,state):
-        center,zoom,angle,channels=state
+        center,zoom,angle,channels,self.flip_x,self.flip_y=state
         self.center=QPointF(center)
         self.zoom=zoom
         self.angle=angle
@@ -134,7 +158,7 @@ class SlideCanvas(QWidget):
             return
         anchor=self.image_at(p)
         self.zoom=min(32.,max(1e-9,self.zoom*factor))
-        self.center=anchor-self.rotate((p-QPointF(self.width()/2,self.height()/2))/self.zoom,-self.angle)
+        self.center=anchor-self.inverse_vector((p-QPointF(self.width()/2,self.height()/2))/self.zoom)
         self.refresh()
 
     def set_channels(self,channels):
@@ -198,7 +222,7 @@ class SlideCanvas(QWidget):
             p.save()
             p.translate(self.width()/2,self.height()/2)
             p.rotate(self.angle)
-            p.scale(self.zoom,self.zoom)
+            p.scale(-self.zoom if self.flip_x else self.zoom,-self.zoom if self.flip_y else self.zoom)
             p.translate(-self.center.x(),-self.center.y())
             for r in self.regions:
                 a=self.cache.get((r,self.channels))
@@ -209,12 +233,29 @@ class SlideCanvas(QWidget):
                            r.width*lv.downsample_x,r.height*lv.downsample_y)
                 p.drawImage(dst,image)
             p.restore()
+            self.draw_scale(p)
             if self.message:
                 p.setPen(QColor("#f5ce8c"))
                 p.drawText(self.rect().adjusted(12,12,-12,-12),
                            Qt.AlignmentFlag.AlignTop|Qt.TextFlag.TextWordWrap,self.message)
         finally:
             p.end()
+
+    def draw_scale(self,p):
+        if not self.reader or self.width()<180:
+            return
+        info=self.reader.info
+        bar=scale_bar(info.pixel_size_x_um,info.pixel_size_y_um,self.zoom,self.angle,min(140,self.width()/3))
+        if bar is None:
+            return
+        length,pixels=bar
+        label=f"{length:g} μm" if length<1000 else f"{length/1000:g} mm"
+        x=self.width()-18-pixels
+        y=self.height()-20
+        p.fillRect(QRectF(x-8,y-25,pixels+16,34),QColor(15,20,28,210))
+        p.setPen(QPen(QColor("white"),2))
+        p.drawLine(QPointF(x,y),QPointF(x+pixels,y))
+        p.drawText(QRectF(x-8,y-24,pixels+16,20),Qt.AlignmentFlag.AlignCenter,label)
 
     def resizeEvent(self,event):
         super().resizeEvent(event)
@@ -233,13 +274,92 @@ class SlideCanvas(QWidget):
         if self._drag is not None:
             delta=event.position()-self._drag
             self._drag=event.position()
-            self.center-=self.rotate(delta/self.zoom,-self.angle)
+            self.center-=self.inverse_vector(delta/self.zoom)
             self.refresh()
 
     def mouseReleaseEvent(self,event):
         if event.button()==Qt.MouseButton.LeftButton:
             self._drag=None
             self.unsetCursor()
+
+
+class Navigator(QWidget):
+    """Unrotated overview, with exact viewport polygon in source coordinates."""
+    def __init__(self,canvas):
+        super().__init__()
+        self.canvas=canvas
+        self.setMinimumHeight(150)
+        self.image=None
+        self.note=""
+        canvas.changed.connect(self.update)
+
+    def rebuild(self):
+        self.image=None
+        self.note=""
+        r=self.canvas.reader
+        if r is not None:
+            lv=r.info.levels[-1]
+            channels=self.canvas.channels
+            # No full-resolution fallback or giant decode for missing pyramids.
+            nbytes=lv.width*lv.height*len(channels)*np.dtype(r.info.dtype).itemsize
+            if max(lv.width,lv.height)<=1024 and nbytes<=8*1024**2:
+                try:
+                    a=preview_rgb(r.read_region(Region(len(r.info.levels)-1,0,0,lv.width,lv.height),channels))
+                    self.image=QImage(a.data,lv.width,lv.height,a.strides[0],QImage.Format.Format_RGB888).copy()
+                except Exception as exc:
+                    self.note=f"缩略图读取失败：{exc}"
+            else:
+                self.note="无足够小的金字塔层；仅显示定位框"
+        self.update()
+
+    def target(self):
+        r=self.canvas.reader
+        if r is None:
+            return QRectF()
+        lv=r.info.levels[0]
+        k=min(max(1,self.width()-12)/lv.width,max(1,self.height()-30)/lv.height)
+        return QRectF((self.width()-lv.width*k)/2,4,lv.width*k,lv.height*k)
+
+    def to_nav(self,p):
+        rect=self.target()
+        lv=self.canvas.reader.info.levels[0]
+        return QPointF(rect.x()+p.x()*rect.width()/lv.width,rect.y()+p.y()*rect.height()/lv.height)
+
+    def paintEvent(self,event):
+        p=QPainter(self)
+        try:
+            p.fillRect(self.rect(),QColor("#202933"))
+            if self.canvas.reader is None:
+                return
+            target=self.target()
+            if self.image is not None:
+                p.drawImage(target,self.image)
+            else:
+                p.fillRect(target,QColor("#455361"))
+            c=self.canvas
+            points=[self.to_nav(c.image_at(QPointF(x,y))) for x,y in
+                    ((0,0),(c.width(),0),(c.width(),c.height()),(0,c.height()))]
+            p.save()
+            p.setClipRect(target)
+            p.setPen(QPen(QColor("#ffd65a"),2))
+            p.drawPolygon(QPolygonF(points))
+            p.restore()
+            p.setPen(QColor("#dde4ee"))
+            p.drawText(QRectF(4,self.height()-23,self.width()-8,20),
+                       Qt.AlignmentFlag.AlignCenter,self.note or "点击定位 · 原始方向")
+        finally:
+            p.end()
+
+    def mousePressEvent(self,event):
+        if event.button()!=Qt.MouseButton.LeftButton or self.canvas.reader is None:
+            return
+        rect=self.target()
+        if not rect.contains(event.position()):
+            return
+        lv=self.canvas.reader.info.levels[0]
+        self.canvas.center=QPointF((event.position().x()-rect.x())/rect.width()*lv.width,
+                                    (event.position().y()-rect.y())/rect.height()*lv.height)
+        self.canvas.refresh()
 
 
 class MainWindow(QMainWindow):
@@ -260,7 +380,9 @@ class MainWindow(QMainWindow):
         self.addToolBar(bar)
         for title,callback in (("打开",self.open_dialog),("打开文件夹",self.open_folder),("合成演示",self.demo),
                 ("适应窗口",self.canvas.fit),("100% 像素",self.canvas.native_zoom),
-                ("放大",lambda:self.zoom_center(1.25)),("缩小",lambda:self.zoom_center(.8))):
+                ("放大",lambda:self.zoom_center(1.25)),("缩小",lambda:self.zoom_center(.8)),
+                ("水平翻转",lambda:self.canvas.toggle_flip("x")),("垂直翻转",lambda:self.canvas.toggle_flip("y")),
+                ("方向复位",self.canvas.reset_orientation)):
             action=QAction(title,self)
             action.triggered.connect(callback)
             bar.addAction(action)
@@ -274,6 +396,13 @@ class MainWindow(QMainWindow):
         self.angle_box.setSuffix("°")
         self.angle_box.valueChanged.connect(self.canvas.set_angle)
         bar.addWidget(self.angle_box)
+        self.zoom_box=QDoubleSpinBox()
+        self.zoom_box.setRange(.000001,3200)
+        self.zoom_box.setDecimals(6)
+        self.zoom_box.setSuffix(" %")
+        self.zoom_box.setKeyboardTracking(False)
+        self.zoom_box.editingFinished.connect(self.apply_zoom)
+        bar.addWidget(self.zoom_box)
         self.files=QListWidget()
         self.files.itemActivated.connect(lambda item:self.open_path(item.data(Qt.ItemDataRole.UserRole)))
         left=QDockWidget("切片列表（双击切换）",self)
@@ -288,10 +417,20 @@ class MainWindow(QMainWindow):
         dock.setWidget(self.details)
         dock.setMinimumWidth(200)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,dock)
+        self.navigator=Navigator(self.canvas)
+        navdock=QDockWidget("导航",self)
+        navdock.setWidget(self.navigator)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea,navdock)
+        self.splitDockWidget(left,navdock,Qt.Orientation.Vertical)
         self.canvas.changed.connect(self.update_status)
         self.canvas.error.connect(lambda msg:self.statusBar().showMessage(msg))
         self.statusBar().showMessage("CPU 浏览原型 · 原始文件只读")
         self.setAcceptDrops(True)
+
+    def apply_zoom(self):
+        if self.canvas.reader is not None:
+            wanted=self.zoom_box.value()/100/self.canvas.devicePixelRatioF()
+            self.zoom_center(wanted/self.canvas.zoom)
 
     def zoom_center(self,factor):
         self.canvas.zoom_at(factor,QPointF(self.canvas.width()/2,self.canvas.height()/2))
@@ -320,6 +459,7 @@ class MainWindow(QMainWindow):
         self.angle_box.blockSignals(True)
         self.angle_box.setValue(self.canvas.angle)
         self.angle_box.blockSignals(False)
+        self.navigator.rebuild()
         self.update_status()
 
     def demo(self):
@@ -328,11 +468,19 @@ class MainWindow(QMainWindow):
     def channel_changed(self,index):
         if index>=0 and self.canvas.reader is not None:
             self.canvas.set_channels(self.channel_box.itemData(index))
+            self.navigator.rebuild()
 
     def update_status(self):
         r=self.canvas.reader
         if r is None:
             return
+        self.zoom_box.blockSignals(True)
+        if not self.zoom_box.hasFocus():
+            self.zoom_box.setValue(self.canvas.zoom*self.canvas.devicePixelRatioF()*100)
+        self.zoom_box.blockSignals(False)
+        self.angle_box.blockSignals(True)
+        self.angle_box.setValue(self.canvas.angle)
+        self.angle_box.blockSignals(False)
         i=r.info
         lv=i.levels[0]
         self.details.setText(f"{Path(self.source).name}\n\n格式：{i.source_format}\n"
@@ -448,6 +596,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self,event):
         self.canvas.set_reader(None)
+        self.navigator.rebuild()
         super().closeEvent(event)
 
 
