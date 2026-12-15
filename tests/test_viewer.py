@@ -1474,3 +1474,75 @@ def test_roi_multiselect_and_protected_batch_actions(app,tmp_path):
         assert not c.selected_indices()
     finally:
         w.close()
+
+
+def test_histogram_mouse_drag_compare_and_lock(app):
+    from PySide6.QtCore import QPoint,Qt
+    from PySide6.QtTest import QTest
+    from bioslide.viewer import FluorescencePanel
+    p=FluorescencePanel()
+    p.configure(("DAPI","FITC"),"uint16")
+    p.resize(360,650);p.show();app.processEvents()
+    try:
+        p.mode.setChecked(True)
+        p.receive_sample(0,{"level":0,"n":100,"low":100.,"high":40000.,"counts":[10,40,40,10],"edges":[0.,16000.,32000.,48000.,65535.]},"")
+        h=p.histogram
+        start=QPoint(round(h.x_at(0)),20)
+        target=QPoint(round(h.x_at(12000)),20)
+        QTest.mousePress(h,Qt.MouseButton.LeftButton,pos=start)
+        QTest.mouseMove(h,target)
+        QTest.mouseRelease(h,Qt.MouseButton.LeftButton,pos=target)
+        assert 11000<p.styles[0].low<13000
+        assert p.styles[0].high==65535
+        adjusted=p.styles
+        events=[]
+        p.changed.connect(events.append)
+        p.compare.setChecked(True)
+        assert events[-1][0].low==0 and p.styles==adjusted
+        assert not p.window_sliders["low"].isEnabled()
+        p.compare.setChecked(False)
+        assert events[-1]==adjusted
+        p.lock.setChecked(True)
+        assert not p.histogram.isEnabled() and not p.auto_button.isEnabled()
+        p.histogram_changed("low",40000)
+        assert p.styles==adjusted
+        p.lock.setChecked(False)
+        p.set_all_visible(False)
+        assert not any(s.enabled for s in p.styles)
+        p.set_all_visible(True)
+        assert all(s.enabled for s in p.styles)
+        p.reset_window()
+        assert p.styles[0].low==0
+    finally:
+        p.close()
+
+
+def test_fluorescence_batch_lock_compatible_and_compare_recipe(app,tmp_path):
+    from PySide6.QtCore import QSettings
+    w=MainWindow(settings=QSettings(str(tmp_path/"locks.ini"),QSettings.Format.IniFormat))
+    w.show();app.processEvents()
+    try:
+        files=[]
+        for name,dtype in (("A","uint16"),("B","uint16"),("C","uint8")):
+            path=tmp_path/f"{name}.ome.tif"
+            tifffile.imwrite(path,np.zeros((2,128,128),dtype=dtype),ome=True,photometric="minisblack",tile=(32,32),metadata={"axes":"CYX","Channel":{"Name":["DAPI","FITC"]}})
+            files.append(path)
+        w.add_paths(files)
+        w.open_path(files[0])
+        p=w.fluorescence_panel
+        p.mode.setChecked(True)
+        p.set_window(0,100,2000,1.5)
+        record=w.current_recipe()
+        p.compare.setChecked(True)
+        assert w.current_recipe()==record
+        p.compare.setChecked(False)
+        assert w.queue_batch(lock=True)==2
+        p.lock.setChecked(True)
+        w.open_path(files[1])
+        assert p.lock.isChecked() and w.current_recipe()==record
+        w.open_path(files[2])
+        assert not p.lock.isChecked()
+        w.open_path(files[0])
+        assert p.lock.isChecked() and w.current_recipe()==record
+    finally:
+        w.close()
