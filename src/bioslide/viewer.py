@@ -2544,6 +2544,7 @@ class MainWindow(QMainWindow):
         self.left_toggle=left.toggleViewAction()
         self.left_toggle.setText("切片/导航")
         self.left_toggle.setToolTip("一键显示或收起左侧栏")
+        self.left_toggle.toggled.connect(left.setVisible)
         magbar.addSeparator()
         magbar.addAction(self.left_toggle)
         self.right_toggle=QAction("参数区",self)
@@ -2785,6 +2786,8 @@ class MainWindow(QMainWindow):
         if not enabled:
             self.settings.remove("workspace/state-v2")
             self.settings.remove("workspace/geometry-v2")
+            self.settings.remove("workspace/left-visible")
+            self.settings.remove("workspace/right-visible")
 
     def restore_workspace_preferences(self):
         if not self.remember_layout_action.isChecked():return
@@ -2792,6 +2795,10 @@ class MainWindow(QMainWindow):
         state=self.settings.value("workspace/state-v2")
         if geometry is not None:self.restoreGeometry(geometry)
         if state is not None:self.restoreState(state)
+        # Explicit visibility survives Qt dock-state restore differences across platforms.
+        self._left_dock.setVisible(self.settings.value("workspace/left-visible",True,type=bool))
+        if not self.settings.value("workspace/right-visible",True,type=bool):
+            for dock in self._work_docks[1:]:dock.hide()
         self.slim_toolbar_action.setChecked(self.settings.value("workspace/slim",False,type=bool))
         self.sync_right_toggle()
 
@@ -2801,6 +2808,10 @@ class MainWindow(QMainWindow):
         state=self._compact_state if self._compact_state is not None else self.saveState()
         self.settings.setValue("workspace/state-v2",state)
         self.settings.setValue("workspace/geometry-v2",self.saveGeometry())
+        if self._compact_state is not None:
+            self.compact_action.setChecked(False)
+        self.settings.setValue("workspace/left-visible",not self._left_dock.isHidden())
+        self.settings.setValue("workspace/right-visible",any(not d.isHidden() for d in self._work_docks[1:]))
         self.settings.setValue("workspace/slim",self.slim_toolbar_action.isChecked())
         self.settings.sync()
 
