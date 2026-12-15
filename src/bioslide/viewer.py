@@ -139,6 +139,8 @@ class SlideCanvas(QWidget):
         self.setMouseTracking(True)
         self.roi_hover=None
         self._roi_move=None
+        self._move_history=[]
+        self._roi_copy=None
         self.move_guard=lambda:True
         self.reader=None
         self.external_read=False
@@ -186,6 +188,8 @@ class SlideCanvas(QWidget):
 
     def set_reader(self,reader):
         self.cancel_roi_move()
+        self._move_history.clear()
+        self._roi_copy=None
         self.timer.stop()
         self.pending.clear()
         self.regions=()
@@ -479,6 +483,7 @@ class SlideCanvas(QWidget):
         if mode not in ("pan","free","pixels","micrometres","measure-line","measure-polygon","move"):
             raise ValueError("unknown ROI mode")
         self.cancel_roi_move()
+        self._roi_copy=None
         if mode!=self.roi_mode:self.measure_points=[]
         self.roi_mode=mode
         self.roi_width,self.roi_height,self.roi_angle=width,height,angle
@@ -515,6 +520,9 @@ class SlideCanvas(QWidget):
         self.update()
 
     def keyPressEvent(self,event):
+        if event.key()==Qt.Key.Key_Escape and self._roi_copy is not None:
+            self._roi_copy=None;self.roi_hover=None;self.unsetCursor()
+            self.update();event.accept();return
         if event.key()==Qt.Key.Key_Escape and self._roi_move is not None:
             self.cancel_roi_move();event.accept();return
         if event.key()==Qt.Key.Key_Escape and (self.roi_start is not None or self.roi_hover is not None):
@@ -527,6 +535,19 @@ class SlideCanvas(QWidget):
             try:self.finish_measurement()
             except ValueError as exc:self.error.emit(str(exc))
             event.accept();return
+        if self.roi_mode in ("move","free","pixels","micrometres") and self._roi_move is None and self._roi_copy is None and self.roi_start is None:
+            if event.key()==Qt.Key.Key_Z and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self.undo_roi_move();event.accept();return
+            if event.key()==Qt.Key.Key_D and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self.arm_roi_copy();event.accept();return
+            directions={Qt.Key.Key_Left:(-1,0),Qt.Key.Key_Right:(1,0),
+                        Qt.Key.Key_Up:(0,-1),Qt.Key.Key_Down:(0,1)}
+            if event.key() in directions:
+                dx,dy=directions[event.key()]
+                step=10 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
+                # Arrow keys follow screen directions, not the possibly rotated source axes.
+                delta=self.inverse_vector(QPointF(dx*step,dy*step))
+                self.nudge_roi(delta.x(),delta.y());event.accept();return
         super().keyPressEvent(event)
 
     def draw_measurements(self,p):
@@ -545,6 +566,7 @@ class SlideCanvas(QWidget):
 
     def cancel_roi_move(self):
         self._roi_move=None
+        self.roi_hover=None
         self.unsetCursor()
         self.update()
 
@@ -562,14 +584,90 @@ class SlideCanvas(QWidget):
         delta=self.image_at(pos)-anchor
         # Snap an axis-aligned ROI to source pixel edges, without changing its
         # width, height, angle, identity, annotations or export history.
-        geometry=fixed_roi(original.cx+delta.x(),original.cy+delta.y(),
-                           original.width,original.height,original.angle,"pixels",self.reader.info)
-        candidate=replace(original,cx=geometry.cx,cy=geometry.cy)
+        candidate=self.translated_roi(original,delta.x(),delta.y())
+        return candidate,self.can_move_roi(index,candidate)
+
+    def translated_roi(self,original,dx,dy):
+        geometry=fixed_roi(original.cx+dx,original.cy+dy,original.width,
+                           original.height,original.angle,"pixels",self.reader.info)
+        return replace(original,cx=geometry.cx,cy=geometry.cy)
+
+    def can_move_roi(self,index,candidate):
+        if self.reader is None or not 0<=index<len(self.rois):return False
+        original=self.rois[index]
+        return (not self.external_read and self.history_reviewed and not self.history_preview
+                and not original.legacy_source and not original.export_count
+                and fits(candidate,self.reader.info)
+                and not overlaps(candidate,[r for i,r in enumerate(self.rois) if i!=index]))
+
+    def commit_roi_move(self,index,candidate,*,record=True):
+        if not self.can_move_roi(index,candidate):
+            self.error.emit("目标不可放置：越界、重叠或ROI已锁定。原位置未改变。")
+            return False
+        original=self.rois[index]
+        if candidate==original:return False
+        if not self.move_guard():
+            self.error.emit("归档冲突，移动已取消。")
+            return False
+        self.rois[index]=candidate
+        self.selected_roi=index
+        if record:
+            self._move_history.append((original,candidate))
+            self._move_history=self._move_history[-50:]
+        self.rois_changed.emit()
+        self.update()
+        return True
+
+    def nudge_roi(self,dx,dy):
+        i=self.selected_roi
+        if self.reader is None or not 0<=i<len(self.rois):return
+        self.commit_roi_move(i,self.translated_roi(self.rois[i],dx,dy))
+
+    def undo_roi_move(self):
+        if not self._move_history:return
+        original,current=self._move_history[-1]
+        i=next((j for j,r in enumerate(self.rois) if r==current),-1)
+        if i<0:
+            self._move_history.pop()
+            self.error.emit("ROI已删除、修改或导出，不能撤销该次移动。")
+            return
+        if self.commit_roi_move(i,original,record=False):self._move_history.pop()
+
+    def arm_roi_copy(self):
+        i=self.selected_roi
+        if self.reader is None or not 0<=i<len(self.rois):return
+        if self.rois[i].legacy_source:
+            self.error.emit("历史保护区不能复制为新ROI。");return
+        if self.external_read or not self.history_reviewed or self.history_preview:return
+        self.cancel_roi_move()
+        self.roi_start=self.roi_end=None
+        self._roi_copy=self.rois[i]
+        self.setFocus()
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.roi_notice.emit("复制尺寸与角度：移动鼠标预览，点击创建独立新ROI，Esc取消。")
+
+    def copy_candidate(self,pos):
+        if self._roi_copy is None or self.reader is None:return None
+        r=self._roi_copy
+        p=self.image_at(pos)
+        geom=fixed_roi(p.x(),p.y(),r.width,r.height,r.angle,"pixels",self.reader.info)
+        new=replace(geom,group=r.group)
         ok=(not self.external_read and self.history_reviewed and not self.history_preview
-            and not original.legacy_source and not original.export_count
-            and fits(candidate,self.reader.info)
-            and not overlaps(candidate,[r for i,r in enumerate(self.rois) if i!=index]))
-        return candidate,ok
+            and len(self.rois)<500 and fits(new,self.reader.info) and not overlaps(new,self.rois))
+        return new,ok
+
+    def place_roi_copy(self,pos):
+        result=self.copy_candidate(pos)
+        if result is None:return
+        roi,ok=result
+        if not ok:
+            self.error.emit("复制位置不可用：请移至不重叠且未越界的位置。")
+            return
+        if not self.move_guard():return
+        self._roi_copy=None
+        self.roi_hover=None
+        self.unsetCursor()
+        self.add_roi(roi)
 
     def begin_roi_move(self,pos):
         index=self.roi_at(pos)
@@ -600,13 +698,7 @@ class SlideCanvas(QWidget):
         if not ok:
             self.error.emit("移动未完成：目标越界、与其他ROI重叠或历史状态未确认，已保留原位置。")
             return
-        if not self.move_guard():
-            self.error.emit("归档冲突，移动已取消。")
-            return
-        self.rois[index]=candidate
-        self.selected_roi=index
-        self.rois_changed.emit()
-        self.update()
+        self.commit_roi_move(index,candidate)
 
     def add_roi(self,roi,*,allow_overlap=False):
         if self.reader is None or not fits(roi,self.reader.info):
@@ -744,7 +836,15 @@ class SlideCanvas(QWidget):
             p.setPen(QPen(QColor("#4d95ff"),1))
             p.drawPolygon(QPolygonF([self.screen_at(QPointF(x,y)) for x,y in roi.legacy_points]))
             p.drawText(self.screen_at(QPointF(roi.cx,roi.cy)),"待核对 · "+roi.legacy_name[:80])
-        if self._roi_move is not None and self.roi_hover is not None:
+        if self._roi_copy is not None and self.roi_hover is not None:
+            result=self.copy_candidate(self.roi_hover)
+            if result is not None:
+                roi,ok=result
+                points=[self.screen_at(QPointF(x,y)) for x,y in roi.corners()]
+                p.setPen(QPen(QColor("#54ded3" if ok else "#ff807c"),2,Qt.PenStyle.DashLine))
+                p.drawPolygon(QPolygonF(points))
+                p.drawText(points[0]+QPointF(3,-5),"点击复制ROI" if ok else "不可放置")
+        elif self._roi_move is not None and self.roi_hover is not None:
             result=self.move_candidate(self.roi_hover)
             if result is not None:
                 roi,ok=result
@@ -755,7 +855,7 @@ class SlideCanvas(QWidget):
         elif self.roi_start is not None and self.roi_end is not None:
             p.setPen(QPen(QColor("#ffd65a"),1,Qt.PenStyle.DashLine))
             p.drawRect(QRectF(self.roi_start,self.roi_end).normalized())
-        elif self.roi_hover is not None and self.roi_mode in ("pixels","micrometres"):
+        elif self.roi_hover is not None and self.roi_mode in ("pixels","micrometres") and self.roi_at(self.roi_hover)<0:
             candidate=self.fixed_roi_preview(self.roi_hover)
             if candidate is not None:
                 roi,ok=candidate
@@ -823,7 +923,10 @@ class SlideCanvas(QWidget):
             event.accept()
 
     def mousePressEvent(self,event):
-        if self.reader is not None and self.roi_mode=="move" and event.button()==Qt.MouseButton.LeftButton:
+        if self.reader is not None and self._roi_copy is not None and event.button()==Qt.MouseButton.LeftButton:
+            self.place_roi_copy(event.position());event.accept();return
+        if self.reader is not None and event.button()==Qt.MouseButton.LeftButton and (
+                self.roi_mode=="move" or (self.roi_mode in ("pixels","micrometres","free") and self.roi_at(event.position())>=0)):
             self.setFocus(Qt.FocusReason.MouseFocusReason)
             self.begin_roi_move(event.position())
             event.accept();return
@@ -861,10 +964,13 @@ class SlideCanvas(QWidget):
 
     def leaveEvent(self,event):
         self.roi_hover=None
+        if self._roi_move is None:self.unsetCursor()
         self.update()
         super().leaveEvent(event)
 
     def mouseMoveEvent(self,event):
+        if self._roi_copy is not None:
+            self.roi_hover=event.position();self.update();return
         if self._roi_move is not None:
             self.roi_hover=event.position()
             self.update()
@@ -878,8 +984,14 @@ class SlideCanvas(QWidget):
             self._drag=event.position()
             self.center-=self.inverse_vector(delta/self.zoom)
             self.refresh()
-        elif self.reader is not None and self.roi_mode in ("pixels","micrometres"):
+        elif self.reader is not None and self.roi_mode in ("pixels","micrometres","free","move"):
             self.roi_hover=event.position()
+            i=self.roi_at(self.roi_hover)
+            if i>=0:
+                r=self.rois[i]
+                self.setCursor(Qt.CursorShape.ForbiddenCursor if r.legacy_source or r.export_count else Qt.CursorShape.OpenHandCursor)
+            else:
+                self.setCursor(Qt.CursorShape.CrossCursor if self.roi_mode!="move" else Qt.CursorShape.ArrowCursor)
             self.update()
 
     def mouseReleaseEvent(self,event):
@@ -1511,6 +1623,14 @@ class ROIPanel(QWidget):
         row.addWidget(edit)
         row.addWidget(remove)
         layout.addLayout(row)
+        extras=QHBoxLayout()
+        copy=QPushButton("复制ROI")
+        copy.setToolTip("Ctrl+D：复制当前尺寸、角度和组别，点击新位置创建")
+        copy.clicked.connect(canvas.arm_roi_copy)
+        undo=QPushButton("撤销移动")
+        undo.setToolTip("Ctrl+Z：撤销最近一次尚未导出的ROI移动")
+        undo.clicked.connect(canvas.undo_roi_move)
+        extras.addWidget(copy);extras.addWidget(undo);layout.addLayout(extras)
         self.details_toggle=QCheckBox("显示选中ROI详细信息")
         layout.addWidget(self.details_toggle)
         self.detail=QLabel("")
@@ -1558,7 +1678,7 @@ class ROIPanel(QWidget):
             for size in ((25,50,100,200,500,1000) if unit=="μm" else (128,256,512,1024,2048,4096)):
                 self.size_preset.addItem(f"{size} × {size} {unit}",size)
         for box in (self.width_box,self.height_box):box.setSuffix(" "+unit)
-        self.note.setText({"pan":"拖动平移、滚轮缩放；选择裁剪模式后再框选。","free":"拖动矩形；位置和角度对应原图。","pixels":"点击中心，以像素固定宽高。","micrometres":"点击中心，需可信物理校准。","measure-line":"点击两点，Esc取消。","measure-polygon":"逐点点击，右键或Enter完成，Esc取消。","move":"按住未导出ROI内部拖动；松开保存，Esc取消。"}[mode])
+        self.note.setText({"pan":"拖动平移、滚轮缩放；选择裁剪模式后再框选。","free":"拖动矩形；位置和角度对应原图。","pixels":"空白处点击创建；框内拖动移动。","micrometres":"需可信物理校准；空白处创建，框内拖动。","measure-line":"点击两点，Esc取消。","measure-polygon":"逐点点击，右键或Enter完成，Esc取消。","move":"按住未导出ROI内部拖动；松开保存，Esc取消。"}[mode])
         for box in (self.width_box,self.height_box,self.angle_box):
             box.setEnabled(fixed)
         self.canvas.configure_roi(mode,self.width_box.value(),self.height_box.value(),self.angle_box.value())
