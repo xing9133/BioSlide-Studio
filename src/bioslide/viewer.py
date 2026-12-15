@@ -10,7 +10,7 @@ import numpy as np
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal, QSettings, QStringListModel, QSize
 from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPolygonF, QPen, QKeySequence
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
-    QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox, QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QColorDialog, QCompleter, QSlider, QStyle)
+    QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox, QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QColorDialog, QCompleter, QSlider, QStyle, QSplitter, QSizePolicy)
 from .cache import TileCache
 from . import project_archive as project
 from .roi import ROI, fixed_roi, dragged_roi, fits, physical_size, overlaps
@@ -814,7 +814,7 @@ class Navigator(QWidget):
     def __init__(self,canvas):
         super().__init__()
         self.canvas=canvas
-        self.setMinimumHeight(150)
+        self.setMinimumHeight(120)
         self.image=None
         self.note=""
         canvas.changed.connect(self.update)
@@ -852,7 +852,7 @@ class Navigator(QWidget):
             return QRectF()
         lv=r.info.levels[0]
         k=min(max(1,self.width()-12)/lv.width,max(1,self.height()-30)/lv.height)
-        return QRectF((self.width()-lv.width*k)/2,4,lv.width*k,lv.height*k)
+        return QRectF((self.width()-lv.width*k)/2,(self.height()-26-lv.height*k)/2,lv.width*k,lv.height*k)
 
     def to_nav(self,p):
         rect=self.target()
@@ -1673,11 +1673,40 @@ class MainWindow(QMainWindow):
         magbar.addWidget(self.mag_note)
         self.files=QListWidget()
         self.files.setObjectName("slideList")
+        self.files.setMinimumHeight(36)
+        self.files.setUniformItemSizes(True)
+        self.files.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.files.itemActivated.connect(lambda item:self.open_path(item.data(Qt.ItemDataRole.UserRole)))
-        left=QDockWidget("切片列表（双击切换）",self)
-        left.setWidget(self.files)
-        left.setMinimumWidth(175)
+        left=QDockWidget("切片与导航",self)
+        left.setMinimumWidth(160)
+        self.left_panel=QWidget()
+        rail=QVBoxLayout(self.left_panel)
+        rail.setContentsMargins(6,6,6,6);rail.setSpacing(5)
+        header=QHBoxLayout()
+        self.slide_count=QLabel("切片  0")
+        header.addWidget(self.slide_count,1)
+        self.file_toggle=QPushButton("收起列表")
+        self.file_toggle.setCheckable(True)
+        self.file_toggle.setToolTip("只收起文件列表，保留全景导航")
+        self.file_toggle.toggled.connect(self.toggle_file_list)
+        header.addWidget(self.file_toggle)
+        rail.addLayout(header)
+        self.slide_filter=QLineEdit()
+        self.slide_filter.setPlaceholderText("搜索文件名…")
+        self.slide_filter.setClearButtonEnabled(True)
+        self.slide_filter.textChanged.connect(self.filter_slides)
+        self.slide_filter.setVisible(False)
+        rail.addWidget(self.slide_filter)
+        self.left_splitter=QSplitter(Qt.Orientation.Vertical)
+        self.left_splitter.setChildrenCollapsible(False)
+        self.left_splitter.addWidget(self.files)
+        self.left_splitter.setHandleWidth(5)
+        rail.addWidget(self.left_splitter,1)
+        left.setWidget(self.left_panel)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea,left)
+        self._left_dock=left
+        self.files.model().rowsInserted.connect(self.refresh_slide_list)
+        self.files.model().rowsRemoved.connect(self.refresh_slide_list)
         self.details=QLabel("尚未打开图像")
         self.details.setWordWrap(True)
         self.details.setMargin(12)
@@ -1731,18 +1760,25 @@ class MainWindow(QMainWindow):
         self.tabifyDockWidget(fdock,rdock)
         fdock.raise_()
         self.navigator=Navigator(self.canvas)
-        navdock=QDockWidget("导航",self)
-        navdock.setWidget(self.navigator)
-        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea,navdock)
-        self.splitDockWidget(left,navdock,Qt.Orientation.Vertical)
-        self._work_docks=(left,navdock,dock,fdock,bdock,rdock)
-        for name,widget in zip(("slides","navigator","metadata","fluorescence","brightfield","roi"),self._work_docks):
+        nav_panel=QWidget()
+        nav_layout=QVBoxLayout(nav_panel)
+        nav_layout.setContentsMargins(0,2,0,0);nav_layout.setSpacing(4)
+        nav_title=QLabel("全景导航 · 点击定位")
+        nav_title.setStyleSheet("font-weight:600; color:#526477;")
+        nav_layout.addWidget(nav_title)
+        nav_layout.addWidget(self.navigator,1)
+        self.left_splitter.addWidget(nav_panel)
+        self.left_splitter.setStretchFactor(0,0)
+        self.left_splitter.setStretchFactor(1,1)
+        self._work_docks=(left,dock,fdock,bdock,rdock)
+        for name,widget in zip(("slides","metadata","fluorescence","brightfield","roi"),self._work_docks):
             widget.setObjectName("bioslide_"+name)
         self._roi_dock=rdock
         self._fluorescence_dock=fdock
         self._brightfield_dock=bdock
         self._compact_state=None
         self.canvas.changed.connect(self.update_status)
+        self.canvas.rois_changed.connect(self.refresh_current_slide_summary)
         self.canvas.error.connect(lambda msg:self.statusBar().showMessage(msg))
         self.canvas.error.connect(lambda msg:self.roi_panel.archive_note.setText(msg) if self.canvas.roi_mode!='pan' else None)
         self.statusBar().showMessage("CPU 浏览原型 · 原始文件只读")
@@ -1811,8 +1847,23 @@ class MainWindow(QMainWindow):
         self.zoom_box.setMaximumWidth(100)
         quick.addWidget(self.zoom_box)
         self.rotation_slider.setEnabled(False);self.zoom_slider.setEnabled(False)
-        self.resizeDocks([left,fdock],[210,320],Qt.Orientation.Horizontal)
+        self.resizeDocks([left,fdock],[200,300],Qt.Orientation.Horizontal)
         view_menu.addAction(quick.toggleViewAction())
+        self.left_toggle=left.toggleViewAction()
+        self.left_toggle.setText("切片/导航")
+        self.left_toggle.setToolTip("一键显示或收起左侧栏")
+        magbar.addSeparator()
+        magbar.addAction(self.left_toggle)
+        self.right_toggle=QAction("参数区",self)
+        self.right_toggle.setCheckable(True)
+        self.right_toggle.setChecked(True)
+        self.right_toggle.toggled.connect(self.toggle_right_panel)
+        magbar.addAction(self.right_toggle)
+        view_menu.addAction(self.right_toggle)
+        for panel in (dock,fdock,bdock,rdock):
+            panel.visibilityChanged.connect(self.sync_right_toggle)
+        self.refresh_slide_list()
+        QTimer.singleShot(0,self.initialize_rail_sizes)
         self._normal_layout=self.saveState()
         project_menu=self.menuBar().addMenu("科研项目")
         for title,callback in (("保存项目为…",self.save_project_file),
@@ -1876,6 +1927,72 @@ class MainWindow(QMainWindow):
             action=color_menu.addAction(title)
             action.triggered.connect(callback)
 
+    def initialize_rail_sizes(self):
+        self.resizeDocks([self._left_dock,self._fluorescence_dock],[200,300],Qt.Orientation.Horizontal)
+        self.resize_slide_list()
+
+    def refresh_slide_list(self,*args):
+        total=self.files.count()
+        self.slide_filter.setVisible(total>=6 and not self.file_toggle.isChecked())
+        self.filter_slides(self.slide_filter.text())
+        self.resize_slide_list()
+
+    def filter_slides(self,query):
+        query=query.casefold().strip()
+        visible=0
+        for i in range(self.files.count()):
+            item=self.files.item(i)
+            name=Path(str(item.data(Qt.ItemDataRole.UserRole))).name
+            match=not query or query in name.casefold()
+            item.setHidden(not match)
+            visible+=int(match)
+        self.slide_count.setText(f"切片  {visible}/{self.files.count()}" if query else f"切片  {self.files.count()}")
+        self.resize_slide_list()
+
+    def resize_slide_list(self):
+        if not hasattr(self,"left_splitter") or self.left_splitter.count()<2 or self.file_toggle.isChecked():
+            return
+        count=sum(not self.files.item(i).isHidden() for i in range(self.files.count()))
+        # For one or two files, use only a few rows; for many files allow scrolling
+        # and a manually resizable divider. No file decoding or IO is performed.
+        row=max(26,self.files.sizeHintForRow(0))
+        wanted=min(220,max(38,count*row+8))
+        available=max(200,self.left_splitter.height())
+        self.left_splitter.setSizes([wanted,max(120,available-wanted)])
+
+    def toggle_file_list(self,collapsed):
+        self.files.setVisible(not collapsed)
+        self.slide_filter.setVisible(not collapsed and self.files.count()>=6)
+        self.file_toggle.setText("展开列表" if collapsed else "收起列表")
+        if not collapsed:self.resize_slide_list()
+
+    def refresh_current_slide_summary(self):
+        if self.active_path is None:return
+        for i in range(self.files.count()):
+            item=self.files.item(i)
+            if item.data(Qt.ItemDataRole.UserRole)==self.active_path:
+                new=[r for r in self.canvas.rois if not r.legacy_source]
+                done=sum(bool(r.export_count) for r in new)
+                name=Path(self.active_path).name
+                item.setText(f"{name}  ·  {done}/{len(new)}" if new else name)
+                item.setToolTip(f"{self.active_path}\n新ROI：{len(new)}；已导出：{done}")
+                break
+
+    def sync_right_toggle(self,*args):
+        if not hasattr(self,"right_toggle"):return
+        shown=any(not panel.isHidden() for panel in self._work_docks[1:])
+        old=self.right_toggle.blockSignals(True)
+        self.right_toggle.setChecked(shown)
+        self.right_toggle.blockSignals(old)
+
+    def toggle_right_panel(self,enabled):
+        if enabled:
+            if self.compact_action.isChecked():self.compact_action.setChecked(False)
+            self.show_color_panel()
+        else:
+            for panel in self._work_docks[1:]:panel.hide()
+        self.sync_right_toggle()
+
     def set_compact_view(self,enabled):
         if enabled:
             if self._compact_state is None:self._compact_state=self.saveState()
@@ -1888,6 +2005,10 @@ class MainWindow(QMainWindow):
         self.compact_action.setChecked(False)
         self._compact_state=None
         self.restoreState(self._normal_layout)
+        self.file_toggle.setChecked(False)
+        self.slide_filter.clear()
+        self.initialize_rail_sizes()
+        self.sync_right_toggle()
 
     def sync_quick_mode(self,*args):
         mode=self.roi_panel.mode.currentData()
@@ -3685,6 +3806,7 @@ class MainWindow(QMainWindow):
             if self.files.item(i).data(Qt.ItemDataRole.UserRole)==path:
                 self.files.setCurrentRow(i)
                 break
+        self.refresh_current_slide_summary()
 
     def dragEnterEvent(self,event):
         if any(u.isLocalFile() for u in event.mimeData().urls()):
