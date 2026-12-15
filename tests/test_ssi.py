@@ -48,6 +48,7 @@ def test_copy_only_roundtrip(tmp_path):
     source.write_bytes(b"slide")
     side=source.with_suffix("")
     side.mkdir()
+    (side/"Slidedat.ini").write_text("[fixture]\nname=synthetic",encoding="utf-8")
     (side/"data.dat").write_bytes(b"original")
     with SyntheticReader(width=200,height=200) as r:
         roi=replace(fixed_roi(100,100,30,40,0,"pixels",r.info),label="肺泡",group="Control",note="SFTPC")

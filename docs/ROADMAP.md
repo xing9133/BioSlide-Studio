@@ -37,3 +37,6 @@
 2026-12-15 用户确认：跨切片导出为可选辅助，按每张切片已手工选择的ROI独立提取。Stage 7只对接 image-layout，取消其他组图/机制图项目联动。
 
 Stage 7 接口范围见 [IMAGE-LAYOUT-BRIDGE.md](IMAGE-LAYOUT-BRIDGE.md)。
+
+## 0.7.3 Stage 8.1 safety preflight
+0.7.2 real SVS browser workflow passed, including 200 μm overview (162 px; rounding error 0.078%) and 25 μm detail (50 px; rounding error 0.20%), exact RGB comparison and unchanged source hash. GUI failed due to uninitialized external_read; fix submitted. MRXS standard same-name directory and Slidedat.ini preflight per https://openslide.org/formats/mirax/. Added bounded relative-path/size/mtime inventory and INI SHA256; not a full data-content hash or proprietary index validation. OpenSlide still decodes. Reject symlinks/reparse points, missing/oversized metadata and changed opening signature; SSI copy requires matching new backup and copied bundle fingerprint. Old MRXS project signatures cannot automatically rebind; local old records retained and block new empty archive. No missing-index reconstruction, TissueFAXS decoding or real CaseViewer/SaiViewer validation. Public MRXS archive listing not reachable through research tool; actual MRXS decoding pending accessible licensed sample. New tests synthetic filesystem fixtures only, CI pending.

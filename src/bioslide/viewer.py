@@ -78,6 +78,7 @@ class SlideCanvas(QWidget):
         self.setMinimumSize(320,240)
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.reader=None
+        self.external_read=False
         self.center=QPointF()
         self.angle=0.0
         self.flip_x=False
@@ -1780,7 +1781,7 @@ class MainWindow(QMainWindow):
     def autosave_project(self,closing=False):
         if not self.recovery_enabled or not (self.file_paths or self.project_pending):
             return
-        if self._restoring_rois or self.canvas.external_read or (not closing and QApplication.activeModalWidget() is not None):
+        if self._restoring_rois or getattr(self.canvas,'external_read',False) or (not closing and QApplication.activeModalWidget() is not None):
             return
         try:
             entries=self.project_entries()
@@ -2893,6 +2894,14 @@ class MainWindow(QMainWindow):
             if raw is not None:
                 self.canvas.rois=decode_archive(path,reader,json.loads(raw))
             else:
+                if Path(path).suffix.lower()==".mrxs":
+                    # A changed companion directory or a legacy signature must never
+                    # silently turn a slide with annotations into an empty archive.
+                    for key in self.settings.allKeys():
+                        if key.startswith("roi_annotations/"):
+                            rec=json.loads(self.settings.value(key))
+                            if rec.get("source",{}).get("path")==str(Path(path).resolve()):
+                                raise ValueError("发现旧MRXS归档或配套目录变化；请备份并人工核对，禁止自动覆盖")
                 old=project.legacy_tiff_archive(path,reader,self.settings)
                 if old is not None:
                     self.canvas.rois=old

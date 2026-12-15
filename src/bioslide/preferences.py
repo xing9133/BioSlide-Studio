@@ -11,10 +11,16 @@ def signature(path,reader):
     p=Path(path)
     stat=p.stat()
     lv=reader.info.levels[0]
-    return {"path":str(p.resolve()),"size":stat.st_size,"mtime_ns":stat.st_mtime_ns,
+    record={"path":str(p.resolve()),"size":stat.st_size,"mtime_ns":stat.st_mtime_ns,
             "width":lv.width,"height":lv.height,"channels":list(reader.info.channels),
             "series":getattr(reader,"series",None),"z":getattr(reader,"z",None),
             "t":getattr(reader,"t",None)}
+    if p.suffix.lower()==".mrxs":
+        from .mrxs_bundle import fingerprint
+        record["bundle"]=fingerprint(p)
+        if getattr(reader,"opening_bundle",record["bundle"])!=record["bundle"]:
+            raise ValueError("MRXS配套目录在打开后发生变化")
+    return record
 
 def encode_view(path,reader,state,dpr):
     center,zoom,angle,channels,fx,fy=state

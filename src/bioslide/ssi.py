@@ -176,6 +176,9 @@ def load_source_backup(path,source):
     stat=source.stat()
     if Path(sig["path"]).resolve()!=source or sig["size"]!=stat.st_size or sig["mtime_ns"]!=stat.st_mtime_ns:
         raise ValueError("备份与原始MRXS路径、大小或修改时间不匹配")
+    from .mrxs_bundle import fingerprint
+    if sig.get("bundle")!=fingerprint(source):
+        raise ValueError("MRXS备份缺少新版配套目录指纹或数据已变化；拒绝写回")
     info=SlideInfo((Level(sig["width"],sig["height"]),),tuple(sig["channels"]),sig["dtype"],
                    sig["pixel_size_x_um"],sig["pixel_size_y_um"])
     rois=[ROI(**r) for r in rec["rois"]]
@@ -185,14 +188,16 @@ def load_source_backup(path,source):
 def copy_slide(source,destination):
     if source.suffix.lower()!=".mrxs" or not source.is_file():
         raise ValueError("仅支持本地MRXS文件")
+    from .mrxs_bundle import fingerprint
+    before=fingerprint(source)
     side=source.with_suffix("")
-    if not side.is_dir() or side.is_symlink() or any(p.is_symlink() for p in side.rglob("*")):
-        raise ValueError("MRXS配套目录缺失或包含符号链接")
     if destination.exists() or source.parent==destination or side in destination.parents:
         raise ValueError("目标必须是全新的独立目录")
     destination.mkdir(parents=False)
     shutil.copy2(source,destination/source.name)
     shutil.copytree(side,destination/side.name)
+    if fingerprint(source)!=before or fingerprint(destination/source.name)!=before:
+        raise ValueError("MRXS复制前后配套目录指纹不一致；保留副本供核对，不写入")
     return destination/source.name
 
 def fetch_history(client,source):

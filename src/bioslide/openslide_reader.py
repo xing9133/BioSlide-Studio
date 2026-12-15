@@ -22,6 +22,9 @@ class OpenSlideReader(SlideReader):
         except ImportError as exc:
             raise ReaderError("Install optional openslide-python and openslide-bin") from exc
         self.path = Path(path)
+        if self.path.suffix.lower()=='.mrxs':
+            from .mrxs_bundle import fingerprint
+            self.opening_bundle=fingerprint(self.path)
         self._slide = openslide.OpenSlide(str(self.path))
         s = self._slide
         try:

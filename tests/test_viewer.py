@@ -776,6 +776,7 @@ def test_project_recovery_snapshot(app,tmp_path):
     from bioslide.project_recovery import Recovery
     w=MainWindow(settings=QSettings(str(tmp_path/"prefs.ini"),QSettings.Format.IniFormat))
     w.recovery=Recovery(tmp_path/"recovery")
+    assert w.canvas.external_read is False
     try:
         path=tmp_path/"unopened.tif";path.write_bytes(b"fixture")
         w.add_paths([path])
