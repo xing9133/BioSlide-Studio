@@ -6,13 +6,14 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal
+from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal, QSettings
 from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPolygonF, QPen, QKeySequence
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
-    QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit)
+    QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox)
 from .cache import TileCache
 from .reader import SyntheticReader, Region
 from .geometry import scale_bar
+from .preferences import DEFAULT_KEYS, encode_view, decode_view
 from .magnification import objective_value, optical_to_zoom, zoom_to_optical, ZOOM_MIN, ZOOM_MAX
 from .tiles import choose_level, visible_tiles
 from .open_slide import open_slide, select_backend, BIOFORMATS, OPENSLIDE, TIFF
@@ -58,6 +59,8 @@ class SlideCanvas(QWidget):
         self.pending=deque()
         self.message=""
         self._drag=None
+        self.pan_button=Qt.MouseButton.LeftButton
+        self.wheel_inverted=False
         self.timer=QTimer(self)
         self.timer.setInterval(1)
         self.timer.timeout.connect(self.load_next)
@@ -270,6 +273,8 @@ class SlideCanvas(QWidget):
         delta=event.angleDelta().y()/120
         if not delta and not event.pixelDelta().isNull():
             delta=event.pixelDelta().y()/120
+        if self.wheel_inverted:
+            delta=-delta
         if delta:
             self.zoom_at(base**max(-32,min(32,delta)),event.position())
         event.accept()
@@ -282,7 +287,7 @@ class SlideCanvas(QWidget):
             event.accept()
 
     def mousePressEvent(self,event):
-        if event.button()==Qt.MouseButton.LeftButton:
+        if event.button()==self.pan_button:
             self._drag=event.position()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
@@ -294,7 +299,7 @@ class SlideCanvas(QWidget):
             self.refresh()
 
     def mouseReleaseEvent(self,event):
-        if event.button()==Qt.MouseButton.LeftButton:
+        if event.button()==self.pan_button:
             self._drag=None
             self.unsetCursor()
 
@@ -379,7 +384,7 @@ class Navigator(QWidget):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self,settings=None):
         super().__init__()
         self.setWindowTitle("BioSlide Studio · 研究预览")
         self.resize(1100,720)
@@ -391,6 +396,9 @@ class MainWindow(QMainWindow):
         self.file_options={}
         self.states={}
         self.file_paths=set()
+        self.settings=settings if settings is not None else QSettings('BioSlideStudio','BioSlideStudio')
+        self.remember_views=self.settings.value('remember_views',False,type=bool)
+        self.shortcut_actions={}
         bar=QToolBar("切片浏览")
         bar.setMovable(False)
         self.addToolBar(bar)
@@ -402,6 +410,8 @@ class MainWindow(QMainWindow):
             action=QAction(title,self)
             action.triggered.connect(callback)
             bar.addAction(action)
+            if title in DEFAULT_KEYS:
+                self.shortcut_actions[title]=action
         self.channel_box=QComboBox()
         self.channel_box.setMinimumWidth(145)
         self.channel_box.currentIndexChanged.connect(self.channel_changed)
@@ -464,6 +474,108 @@ class MainWindow(QMainWindow):
         self.canvas.error.connect(lambda msg:self.statusBar().showMessage(msg))
         self.statusBar().showMessage("CPU 浏览原型 · 原始文件只读")
         self.setAcceptDrops(True)
+        menu=self.menuBar().addMenu("设置")
+        prefs=menu.addAction("快捷键与鼠标")
+        prefs.triggered.connect(self.edit_preferences)
+        self.load_preferences()
+
+    def load_preferences(self):
+        keys={name:str(self.settings.value("keys/"+name,key)) for name,key in DEFAULT_KEYS.items()}
+        if not self.apply_shortcuts(keys):
+            self.apply_shortcuts(DEFAULT_KEYS)
+        self.canvas.pan_button=(Qt.MouseButton.MiddleButton if self.settings.value("pan_button","left")=="middle" else Qt.MouseButton.LeftButton)
+        self.canvas.wheel_inverted=self.settings.value("wheel_inverted",False,type=bool)
+
+    def apply_shortcuts(self,keys):
+        sequences={name:QKeySequence(keys.get(name,""),QKeySequence.SequenceFormat.PortableText)
+                   for name in self.shortcut_actions}
+        used=[s.toString(QKeySequence.SequenceFormat.PortableText) for s in sequences.values() if not s.isEmpty()]
+        if len(used)!=len(set(used)):
+            return False
+        for name,seq in sequences.items():
+            self.shortcut_actions[name].setShortcut(seq)
+        return True
+
+    def edit_preferences(self):
+        dialog=QDialog(self)
+        dialog.setWindowTitle("快捷键与鼠标设置")
+        layout=QFormLayout(dialog)
+        editors={}
+        for name,action in self.shortcut_actions.items():
+            edit=QKeySequenceEdit(action.shortcut())
+            edit.setMaximumSequenceLength(1)
+            editors[name]=edit
+            layout.addRow(name,edit)
+        pan=QComboBox()
+        pan.addItems(["左键拖动","中键拖动"])
+        pan.setCurrentIndex(int(self.canvas.pan_button==Qt.MouseButton.MiddleButton))
+        layout.addRow("平移",pan)
+        reverse=QCheckBox("反转滚轮缩放方向")
+        reverse.setChecked(self.canvas.wheel_inverted)
+        layout.addRow(reverse)
+        remember=QCheckBox("跨重启保存已打开切片的视野（仅本机，包含本地路径）")
+        remember.setChecked(self.remember_views)
+        layout.addRow(remember)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel|QDialogButtonBox.StandardButton.RestoreDefaults)
+        layout.addRow(buttons)
+        def reset():
+            for name,edit in editors.items():
+                edit.setKeySequence(QKeySequence(DEFAULT_KEYS[name]))
+            pan.setCurrentIndex(0)
+            reverse.setChecked(False)
+            remember.setChecked(False)
+        buttons.button(QDialogButtonBox.StandardButton.RestoreDefaults).clicked.connect(reset)
+        buttons.rejected.connect(dialog.reject)
+        def accept():
+            keys={name:edit.keySequence().toString(QKeySequence.SequenceFormat.PortableText) for name,edit in editors.items()}
+            if not self.apply_shortcuts(keys):
+                QMessageBox.warning(dialog,"快捷键冲突","请为不同操作设置不同快捷键。")
+                return
+            for name,key in keys.items():
+                self.settings.setValue("keys/"+name,key)
+            self.settings.setValue("pan_button","middle" if pan.currentIndex() else "left")
+            self.settings.setValue("wheel_inverted",reverse.isChecked())
+            self.remember_views=remember.isChecked()
+            self.settings.setValue("remember_views",self.remember_views)
+            if not self.remember_views:
+                self.settings.remove("views")
+            self.settings.sync()
+            self.load_preferences()
+            dialog.accept()
+        buttons.accepted.connect(accept)
+        dialog.exec()
+
+    def save_active_view(self):
+        if self.active_path is None or self.canvas.reader is None:
+            return
+        state=self.canvas.view_state()
+        self.states[self.active_path]=state
+        if self.remember_views:
+            import hashlib,json
+            key=hashlib.sha256(self.active_path.encode("utf-8")).hexdigest()
+            try:
+                record=encode_view(self.active_path,self.canvas.reader,state,self.canvas.devicePixelRatioF())
+                self.settings.setValue("views/"+key,json.dumps(record,ensure_ascii=False))
+                self.settings.sync()
+            except (OSError,ValueError,TypeError):
+                self.statusBar().showMessage("无法保存当前切片视野",4000)
+
+    def saved_view(self,path,reader):
+        if not self.remember_views or path is None:
+            return None
+        import hashlib,json
+        key=hashlib.sha256(path.encode("utf-8")).hexdigest()
+        try:
+            value=self.settings.value("views/"+key)
+            if not value:
+                return None
+            data=decode_view(path,reader,json.loads(value),self.canvas.devicePixelRatioF())
+            if data is None:
+                return None
+            x,y,zoom,angle,channels,fx,fy=data
+            return (QPointF(x,y),zoom,angle,channels,fx,fy)
+        except (OSError,ValueError,TypeError,KeyError):
+            return None
 
     def objective(self):
         return objective_value(getattr(self.canvas.reader,"objective_power",None))
@@ -510,13 +622,18 @@ class MainWindow(QMainWindow):
         self.canvas.zoom_at(factor,QPointF(self.canvas.width()/2,self.canvas.height()/2))
 
     def attach(self,reader,source,*,path_key=None):
-        if self.active_path is not None and self.canvas.reader is not None:
-            self.states[self.active_path]=self.canvas.view_state()
+        self.save_active_view()
         self.source=str(source)
         self.active_path=path_key
         self.canvas.set_reader(reader)
-        if path_key in self.states:
-            self.canvas.restore_state(self.states[path_key])
+        state=self.states.get(path_key) or self.saved_view(path_key,reader)
+        if state is not None:
+            try:
+                self.canvas.restore_state(state)
+            except ValueError:
+                self.canvas.set_channels((0,))
+                self.canvas.reset_orientation()
+                self.canvas.fit()
         self.channel_box.blockSignals(True)
         self.channel_box.clear()
         if len(reader.info.channels)>=3:
@@ -671,6 +788,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self,"无法读取文件夹",str(exc))
 
     def closeEvent(self,event):
+        self.save_active_view()
         self.canvas.set_reader(None)
         self.sync_magnification(force=True)
         self.navigator.rebuild()

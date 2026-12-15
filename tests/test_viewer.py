@@ -202,3 +202,39 @@ def test_free_magnification_and_wheel(app):
     assert not w.mag_box.isEnabled()
     assert all(not a.isEnabled() for _,a in w.mag_actions)
     w.close()
+
+
+def test_preferences_and_persistent_view(app,tmp_path):
+    from PySide6.QtCore import QSettings,Qt
+    from bioslide.preferences import DEFAULT_KEYS
+    settings=QSettings(str(tmp_path/"prefs.ini"),QSettings.Format.IniFormat)
+    settings.setValue("remember_views",True)
+    settings.setValue("pan_button","middle")
+    settings.setValue("wheel_inverted",True)
+    path=tmp_path/"sample.tif"
+    tifffile.imwrite(path,np.ones((80,100),dtype=np.uint16),tile=(16,16))
+    w=MainWindow(settings=settings)
+    w.show()
+    app.processEvents()
+    assert w.canvas.pan_button==Qt.MouseButton.MiddleButton
+    assert w.canvas.wheel_inverted
+    keys=dict(DEFAULT_KEYS)
+    keys["打开"]="Ctrl+Alt+O"
+    assert w.apply_shortcuts(keys)
+    keys["放大"]=keys["打开"]
+    assert not w.apply_shortcuts(keys)
+    w.open_path(path)
+    w.canvas.set_angle(37)
+    w.canvas.toggle_flip("x")
+    w.canvas.zoom_at(1.3,QPointF(100,80))
+    saved=w.canvas.view_state()
+    w.close()
+    settings.sync()
+    other=MainWindow(settings=settings)
+    other.show()
+    app.processEvents()
+    other.open_path(path)
+    actual=other.canvas.view_state()
+    assert (actual[0]-saved[0]).manhattanLength()<1e-7
+    assert actual[1:]==saved[1:]
+    other.close()

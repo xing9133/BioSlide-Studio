@@ -2,11 +2,11 @@
 
 科研数字切片工作站 / Research whole-slide imaging workstation
 
-**0.3.3-dev0 — desktop viewer prototype, not a validated release.**
+**0.3.4-dev0 — desktop viewer prototype, not a validated release.**
 CPU-first, offline-first, source-preserving. Research only, not clinical diagnosis.
 Stage 2.6 metadata and viewport geometry tests passed. Real VSI and SVS fixture
 jobs passed previously; real XLEF verification remains pending.
-Windows/Linux GUI, rotation and multi-file CI passed. Navigator, flips, physical scale bar and percent zoom CI passed. Free equivalent magnification (e.g. 63.25x), wheel and fine zoom added; new CI pending. No installer.
+Windows/Linux GUI, rotation and multi-file CI passed. Navigator, flips, physical scale bar and percent zoom CI passed. Free equivalent magnification and wheel GUI tests passed. Custom shortcuts, mouse controls and opt-in local view persistence added; new CI pending. No installer.
 
     python -m pip install -e ".[gui,tiled,openslide]"
     python -m bioslide.viewer
