@@ -1336,3 +1336,49 @@ def test_move_roi_mouse_drag_and_safety(app,tmp_path):
         assert other.canvas.rois[0].export_count==1
     finally:
         other.close()
+
+
+def test_direct_crop_drag_copy_nudge_and_undo(app,tmp_path):
+    from PySide6.QtCore import QPointF, Qt, QSettings
+    from PySide6.QtTest import QTest
+    from bioslide.roi import fixed_roi
+    path=tmp_path/"direct.tif"
+    tifffile.imwrite(path,np.zeros((512,512),dtype=np.uint16),tile=(32,32))
+    w=MainWindow(settings=QSettings(str(tmp_path/"direct.ini"),QSettings.Format.IniFormat))
+    w.resize(1366,768);w.show();app.processEvents()
+    try:
+        w.open_path(path)
+        c=w.canvas;c.history_reviewed=True
+        w.quick_roi_mode("pixels")
+        w.roi_panel.width_box.setValue(48)
+        w.roi_panel.height_box.setValue(48)
+        c.fit();drain(c)
+        pos=lambda x,y:c.screen_at(QPointF(x,y)).toPoint()
+        QTest.mouseClick(c,Qt.MouseButton.LeftButton,pos=pos(100,100))
+        assert len(c.rois)==1
+        original=c.rois[0]
+        QTest.mousePress(c,Qt.MouseButton.LeftButton,pos=pos(100,100))
+        QTest.mouseMove(c,pos(200,200))
+        QTest.mouseRelease(c,Qt.MouseButton.LeftButton,pos=pos(200,200))
+        moved=c.rois[0]
+        assert len(c.rois)==1 and moved.uid==original.uid and moved.cx>190
+        assert c.roi_mode=="pixels"
+        QTest.keyClick(c,Qt.Key.Key_Right)
+        assert c.rois[0].cx==moved.cx+1
+        QTest.keyClick(c,Qt.Key.Key_Z,Qt.KeyboardModifier.ControlModifier)
+        assert c.rois[0]==moved
+        QTest.keyClick(c,Qt.Key.Key_Z,Qt.KeyboardModifier.ControlModifier)
+        assert c.rois[0]==original
+        QTest.keyClick(c,Qt.Key.Key_D,Qt.KeyboardModifier.ControlModifier)
+        assert c._roi_copy is not None
+        QTest.mouseClick(c,Qt.MouseButton.LeftButton,pos=pos(300,300))
+        assert len(c.rois)==2 and c.rois[1].uid!=original.uid
+        assert c.rois[1].width==original.width and c.rois[1].height==original.height
+        assert c.rois[1].export_count==0
+        c.mark_exported(original.uid)
+        QTest.mousePress(c,Qt.MouseButton.LeftButton,pos=pos(100,100))
+        QTest.mouseMove(c,pos(150,150))
+        QTest.mouseRelease(c,Qt.MouseButton.LeftButton,pos=pos(150,150))
+        assert len(c.rois)==2 and c.rois[0].cx==original.cx
+    finally:
+        w.close()
