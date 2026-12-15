@@ -60,11 +60,11 @@ QPushButton[role="primary"]:hover,QToolButton[role="primary"]:hover { background
 QPushButton:disabled,QToolButton:disabled { color:#94a3b8; }
 QDockWidget { font-weight:600; color:#182b41; }
 QDockWidget::title { background:#e6edf5; padding:7px 8px; border-bottom:1px solid #dbe3ec; }
-QDockWidget#bioslide_slides::title,QDockWidget#bioslide_navigator::title { background:#14263b; color:white; }
-QDockWidget#bioslide_slides QListWidget { background:#1c3248; color:#e6eff8; border:0; }
-QDockWidget#bioslide_slides QListWidget::item { padding:8px 5px; }
-QDockWidget#bioslide_slides QListWidget::item:selected { background:#087e86; color:white; }
-QDockWidget#bioslide_slides QListWidget::item:hover { background:#28465d; }
+QDockWidget#bioslide_slides::title,QDockWidget#bioslide_navigator::title { background:#dce6ef; color:#182b41; }
+QListWidget#slideList { background:#f7fafc; color:#182b41; border:0; }
+QListWidget#slideList::item { padding:8px 5px; }
+QListWidget#slideList::item:selected { background:#d9edf0; color:#153b44; }
+QListWidget#slideList::item:hover { background:#e6edf5; }
 QMainWindow::separator { background:#dbe3ec; width:5px; height:5px; }
 QMainWindow::separator:hover { background:#7cb8bf; }
 QTabBar::tab { background:#e6edf5; border:1px solid #dbe3ec; padding:6px 9px; color:#526477; }
@@ -1672,6 +1672,7 @@ class MainWindow(QMainWindow):
         self.mag_note.setObjectName("workspaceHint")
         magbar.addWidget(self.mag_note)
         self.files=QListWidget()
+        self.files.setObjectName("slideList")
         self.files.itemActivated.connect(lambda item:self.open_path(item.data(Qt.ItemDataRole.UserRole)))
         left=QDockWidget("切片列表（双击切换）",self)
         left.setWidget(self.files)
@@ -1696,7 +1697,8 @@ class MainWindow(QMainWindow):
         fdock.setWidget(scroll)
         fdock.setMinimumWidth(230)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,fdock)
-        self.splitDockWidget(dock,fdock,Qt.Orientation.Vertical)
+        # Metadata is an on-demand tab, not a permanent tall block.
+        self.tabifyDockWidget(dock,fdock)
         self.brightfield_panel=BrightfieldPanel()
         self.brightfield_panel.changed.connect(self.apply_brightfield)
         bdock=QDockWidget("明场调色",self)
@@ -1809,6 +1811,7 @@ class MainWindow(QMainWindow):
         self.zoom_box.setMaximumWidth(100)
         quick.addWidget(self.zoom_box)
         self.rotation_slider.setEnabled(False);self.zoom_slider.setEnabled(False)
+        self.resizeDocks([left,fdock],[210,320],Qt.Orientation.Horizontal)
         view_menu.addAction(quick.toggleViewAction())
         self._normal_layout=self.saveState()
         project_menu=self.menuBar().addMenu("科研项目")
