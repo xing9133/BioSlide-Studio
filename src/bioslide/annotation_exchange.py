@@ -4,6 +4,7 @@ from pathlib import Path
 import hashlib
 import json
 import math
+import re
 from .roi import ROI,fits
 from .roi_archive import source_signature,encode_archive
 from .legacy_annotations import MAX_ROWS
@@ -39,7 +40,7 @@ def export_geojson(path,reader,rois):
         if r.group:
             name=r.group+" | "+name
         # QuPath-compatible object type and classification, plus optional custom properties.
-        properties={"objectType":"annotation","name":name,"bioslide_uid":r.uid,
+        properties={"objectType":"annotation","name":name,"bioslide_uid":r.exchange_uid or r.uid,
                     "bioslide_group":r.group,"bioslide_label":r.label,"bioslide_note":r.note,
                     "bioslide_export_count":r.export_count,
                     "bioslide_legacy_name":r.legacy_name,
@@ -70,6 +71,11 @@ def read_geojson(path,info,*,sx=1.,sy=1.,dx=0.,dy=0.):
     if not all(math.isfinite(x) for x in (sx,sy,dx,dy)) or sx==0 or sy==0:
         raise ValueError("无效坐标转换")
     obj=_read(path)
+    return decode_geojson(obj,info,source=Path(path).name,sx=sx,sy=sy,dx=dx,dy=dy)
+
+def decode_geojson(obj,info,*,source="SSI",sx=1.,sy=1.,dx=0.,dy=0.):
+    if not all(math.isfinite(x) for x in (sx,sy,dx,dy)) or sx==0 or sy==0:
+        raise ValueError("无效坐标转换")
     if isinstance(obj,list):
         rows=obj
     elif isinstance(obj,dict) and obj.get("type")=="FeatureCollection":
@@ -103,14 +109,28 @@ def read_geojson(path,info,*,sx=1.,sy=1.,dx=0.,dy=0.):
             note=props.get("bioslide_note",props.get("Description",""))
             if not all(isinstance(s,str) for s in (group,name,label,note)):
                 raise ValueError("无效标注文字")
+            exchanged=props.get("bioslide_uid","")
+            marker=re.search(r"\n\[BioSlide ROI ([0-9a-f]{32})\]$",note)
+            if marker:
+                if exchanged and exchanged!=marker.group(1):
+                    raise ValueError("标注身份冲突")
+                exchanged=marker.group(1)
+                note=note[:marker.start()]
+                if "bioslide_label" not in props:
+                    if " | " in name:
+                        group,label=name.split(" | ",1)
+                    else:
+                        label=name
+            if not isinstance(exchanged,str) or (exchanged and not re.fullmatch(r"[0-9a-f]{32}",exchanged)):
+                raise ValueError("无效标注交换ID")
             # No claim of preserving third-party IDs or export/use counts.
             # Stable identity from geometry+name, independent of filename and row order.
             canonical=sorted(set(points))
             token=json.dumps([canonical,name,group],ensure_ascii=False,allow_nan=False,separators=(",",":"))
             digest=hashlib.sha256(token.encode()).hexdigest()
             r=ROI((x0+x1)/2,(y0+y1)/2,x1-x0,y1-y0,group=group[:80],label=label[:120],
-                  note=note[:500],uid=digest[:32],legacy_source=Path(path).name[:420]+":"+digest,
-                  legacy_name=name[:2048],legacy_kind="GeoJSON Polygon",legacy_points=tuple(points))
+                  note=note[:500],uid=digest[:32],legacy_source=source[:420]+":"+digest,
+                  legacy_name=name[:2048],legacy_kind="GeoJSON Polygon",legacy_points=tuple(points),exchange_uid=exchanged)
             if not fits(r,info):
                 raise ValueError("坐标超出原图边界")
             accepted.append(r)

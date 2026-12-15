@@ -24,7 +24,7 @@ def test_payload_and_readback(tmp_path):
         p.write_text(json.dumps(after))
         rows,issues=read_geojson(p,r.info)
         assert not issues and rows[0].legacy_name==f["properties"]["Caption"]
-        assert roi.uid in rows[0].note
+        assert rows[0].exchange_uid==roi.uid
 
 def test_local_only_and_routes(tmp_path):
     with pytest.raises(ValueError):
@@ -83,4 +83,56 @@ def test_copy_only_roundtrip(tmp_path):
     assert (dest/"ssi_verification.json").exists()
     out=tmp_path/"history.geojson"
     read_history(fake,source,out)
-    assert json.loads(out.read_text())["features"][0]["properties"]["Caption"]=="Control | 肺泡"
+    assert json.loads(out.read_text(encoding="utf-8"))["features"][0]["properties"]["Caption"]=="Control | 肺泡"
+
+
+def test_http_loopback_utf8(tmp_path):
+    from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+    import threading
+    from bioslide.ssi import PREFIX,fetch_history
+    token=str(uuid.uuid4())
+    calls=[]
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.respond()
+        def do_POST(self):
+            self.respond()
+        def do_DELETE(self):
+            self.respond()
+        def respond(self):
+            calls.append((self.command,self.path))
+            if self.path==PREFIX+"/common/version":
+                value="mock-v1"
+            elif self.path.startswith(PREFIX+"/slide/open/local/"):
+                value=token
+            elif self.path==PREFIX+f"/slide/{token}/base_properties":
+                value={"Width":200,"Height":200}
+            elif self.path==PREFIX+f"/slide/{token}/annotations":
+                value={"type":"FeatureCollection","features":[{"type":"Feature","properties":{"Caption":"肺泡"},"geometry":None}]}
+            elif self.path==PREFIX+f"/slide/{token}/close":
+                value=None
+            else:
+                self.send_error(404)
+                return
+            raw=json.dumps(value,ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type","application/json; charset=utf-8")
+            self.send_header("Content-Length",str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        def log_message(self,*args):
+            pass
+    server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
+    th=threading.Thread(target=server.serve_forever,daemon=True)
+    th.start()
+    try:
+        client=SSIClient("http://127.0.0.1:"+str(server.server_port))
+        assert client.version()=="mock-v1"
+        data=fetch_history(client,tmp_path/"肺组织.mrxs")
+        assert data["features"][0]["properties"]["Caption"]=="肺泡"
+        assert "%E8%82%BA" in calls[1][1] and calls[1][1].endswith("?readonly=true")
+        assert calls[-1][0]=="DELETE"
+    finally:
+        server.shutdown()
+        server.server_close()
+        th.join()

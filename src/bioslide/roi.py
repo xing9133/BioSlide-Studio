@@ -28,6 +28,7 @@ class ROI:
     legacy_name: str=""
     legacy_kind: str=""
     legacy_points: tuple=()
+    exchange_uid: str=""
     def __post_init__(self):
         if any(not math.isfinite(v) for v in (self.cx,self.cy,self.angle)):
             raise ValueError("invalid ROI coordinate")
@@ -51,6 +52,8 @@ class ROI:
         if any(len(p)!=2 or not all(isinstance(x,(int,float)) and math.isfinite(x) for x in p) for p in points):
             raise ValueError("invalid legacy vertices")
         object.__setattr__(self,"legacy_points",points)
+        if not isinstance(self.exchange_uid,str) or (self.exchange_uid and (len(self.exchange_uid)!=32 or any(c not in "0123456789abcdef" for c in self.exchange_uid))):
+            raise ValueError("invalid exchange identifier")
     def corners(self):
         c,s=direction(self.angle)
         return tuple((self.cx+x*c-y*s,self.cy+x*s+y*c) for x,y in

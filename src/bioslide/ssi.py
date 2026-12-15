@@ -195,15 +195,18 @@ def copy_slide(source,destination):
     shutil.copytree(side,destination/side.name)
     return destination/source.name
 
-def read_history(client,source,output):
-    if Path(output).exists():
-        raise FileExistsError(str(output))
+def fetch_history(client,source):
     with client.slide(source,readonly=True) as token:
         props=client.properties(token)
         obj=client.annotations(token)
     # SSI coordinate origin is not inferred from dimensions; manual review required.
     obj["bioslide_ssi_image"]={"width":props["Width"],"height":props["Height"]}
-    _write(output,obj)
+    return obj
+
+def read_history(client,source,output):
+    if Path(output).exists():
+        raise FileExistsError(str(output))
+    _write(output,fetch_history(client,source))
 
 def write_copy(client,source,backup,dest,*,confirmed=False):
     if not confirmed:

@@ -45,3 +45,21 @@ def test_portable_copy_and_conflict(tmp_path):
         target.write_bytes(b"different size")
         with pytest.raises(ValueError):
             read_portable(f,target,reader)
+
+
+def test_exchange_identity_dedup_and_conflict(tmp_path):
+    with SyntheticReader(width=200,height=200) as reader:
+        r=replace(fixed_roi(100,100,40,30,37,"pixels",reader.info),group="Control",label="CA1",note="备注")
+        path=tmp_path/"exchange.geojson"
+        export_geojson(path,reader,[r])
+        rows,issues=read_geojson(path,reader.info)
+        assert not issues and rows[0].exchange_uid==r.uid
+        assert merge_reviewed([r],rows,reader.info)==[r]
+        data=json.loads(path.read_text(encoding="utf-8"))
+        data["features"][0]["properties"]["bioslide_note"]="修改"
+        other=tmp_path/"edited.geojson"
+        other.write_text(json.dumps(data),encoding="utf-8")
+        rows,issues=read_geojson(other,reader.info)
+        assert not issues
+        with pytest.raises(ValueError,match="属性冲突"):
+            merge_reviewed([r],rows,reader.info)

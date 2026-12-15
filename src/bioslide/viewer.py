@@ -15,7 +15,7 @@ from .cache import TileCache
 from .roi import ROI, fixed_roi, dragged_roi, fits, physical_size, overlaps
 from .roi_archive import archive_key, encode_archive, decode_archive, group_color
 from .legacy_annotations import candidates, read_caseviewer, merge_reviewed
-from .annotation_exchange import export_geojson, read_geojson, export_portable, read_portable, merge_portable
+from .annotation_exchange import export_geojson, read_geojson, export_portable, read_portable, merge_portable, decode_geojson
 from dataclasses import replace
 import json
 from .roi_export import export_bundle
@@ -1280,7 +1280,10 @@ class MainWindow(QMainWindow):
         for title,callback in (("导入历史XML / GeoJSON",self.import_history),
                                ("导出GeoJSON（第三方交换）",self.save_geojson),
                                ("导出完整标注备份",self.save_portable),
-                               ("恢复完整标注备份",self.load_portable)):
+                               ("恢复完整标注备份",self.load_portable),
+                               ("SSI 本机连接测试",self.ssi_probe),
+                               ("SSI 只读历史标注导入",self.ssi_import),
+                               ("SSI 迁移至新MRXS副本",self.ssi_export_copy)):
             action=history_menu.addAction(title)
             action.triggered.connect(callback)
         color_menu=self.menuBar().addMenu("调色方案")
@@ -1288,6 +1291,116 @@ class MainWindow(QMainWindow):
                                ("同步至列表内切片",self.sync_batch),("清除待同步任务",self.clear_batch)):
             action=color_menu.addAction(title)
             action.triggered.connect(callback)
+
+    def ssi_client(self):
+        from .ssi import SSIClient
+        url,ok=QInputDialog.getText(self,"本机SSI服务","请输入已启动SSI的本机HTTP地址及实际端口：",
+                    text=str(self.settings.value("ssi_url","")))
+        if not ok:
+            return None
+        try:
+            client=SSIClient(url.strip())
+            self.settings.setValue("ssi_url",url.strip())
+            return client
+        except ValueError as exc:
+            QMessageBox.warning(self,"无效连接",str(exc))
+            return None
+
+    def ssi_task(self,fn):
+        # Modal worker; no UI callbacks or native reader access on the worker.
+        # Escape/close cannot release ownership while the task is still running.
+        from PySide6.QtWidgets import QProgressDialog
+        progress=QProgressDialog("正在执行本机SSI操作；请勿同时编辑原切片。","",0,0,self)
+        progress.setCancelButton(None)
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix="bioslide-ssi")
+        future=pool.submit(fn)
+        timer=QTimer(progress)
+        timer.timeout.connect(lambda:progress.accept() if future.done() else None)
+        timer.start(80)
+        try:
+            progress.exec()
+            return future.result()
+        finally:
+            timer.stop()
+            pool.shutdown(wait=True)
+
+    def ssi_probe(self):
+        client=self.ssi_client()
+        if client is None:
+            return
+        try:
+            version=self.ssi_task(client.version)
+            QMessageBox.information(self,"SSI连接响应",str(version))
+        except Exception as exc:
+            QMessageBox.warning(self,"SSI连接失败",str(exc))
+
+    def ssi_import(self):
+        from .ssi import fetch_history
+        c=self.canvas
+        if c.reader is None or self.active_path is None or not self._roi_archive_valid:
+            return
+        if Path(self.active_path).suffix.lower()!=".mrxs":
+            QMessageBox.warning(self,"不支持","此实验性SSI入口仅针对MRXS")
+            return
+        client=self.ssi_client()
+        if client is None:
+            return
+        c.history_reviewed=False
+        self.cancel_history_preview()
+        source=self.active_path
+        try:
+            obj=self.ssi_task(lambda:fetch_history(client,source))
+            meta=obj["bioslide_ssi_image"]
+            lv=c.reader.info.levels[0]
+            if (meta["width"],meta["height"])!=(lv.width,lv.height):
+                raise ValueError("SSI尺寸与当前读取器不一致；请导出GeoJSON并手动校准")
+            rows,issues=decode_geojson(obj,c.reader.info,source="SSI:"+Path(source).name)
+            self.history_issues=issues
+            self.roi_panel.show_preview(rows)
+            self.roi_panel.history_note.setText(f"SSI只读结果：待核对 {len(rows)} 项；未恢复 {len(issues)} 项。尺寸一致不代表坐标一致。\n"+"\n".join(issues[:8]))
+        except Exception as exc:
+            self.roi_panel.history_note.setText("SSI导入失败："+str(exc))
+            QMessageBox.warning(self,"SSI导入失败",str(exc))
+
+    def ssi_export_copy(self):
+        from .ssi import write_copy
+        import tempfile
+        c=self.canvas
+        if c.reader is None or self.active_path is None or not self._roi_archive_valid:
+            return
+        if Path(self.active_path).suffix.lower()!=".mrxs" or not any(not r.legacy_source for r in c.rois):
+            QMessageBox.warning(self,"不支持","需要打开MRXS并至少有一个BioSlide新增ROI")
+            return
+        if not c.history_reviewed:
+            QMessageBox.warning(self,"尚未核对","先核对历史标注状态及坐标")
+            return
+        client=self.ssi_client()
+        if client is None:
+            return
+        parent=QFileDialog.getExistingDirectory(self,"选择新副本的上级目录")
+        if not parent:
+            return
+        source=Path(self.active_path)
+        target=Path(parent)/(source.stem+"_BioSlide_copy")
+        if target.exists():
+            QMessageBox.warning(self,"目录已存在","不覆盖已有副本，请选择其他上级目录")
+            return
+        if QMessageBox.question(self,"确认实验性迁移",
+            "仅写入新MRXS副本，可能占用数GB磁盘。确认已关闭其他写入此切片的程序、在原查看器核对坐标，并允许创建副本？真实厂商兼容尚未验证。")!=QMessageBox.StandardButton.Yes:
+            return
+        try:
+            with tempfile.TemporaryDirectory(prefix="bioslide-ssi-") as temp:
+                backup=Path(temp)/"roi.json"
+                export_portable(backup,source,c.reader,tuple(c.rois))
+                result=self.ssi_task(lambda:write_copy(client,source,backup,target,confirmed=True))
+            QMessageBox.information(self,"SSI回读通过（仍需人工核对）",
+                f"新增 {len(result['inserted'])} 项；请使用CaseViewer打开新副本核对。报告：{target/'ssi_verification.json'}")
+        except Exception as exc:
+            QMessageBox.warning(self,"SSI迁移未完成",str(exc)+"\n若副本已创建，请检查该目录；不要盲目重试。")
 
     def save_geojson(self):
         c=self.canvas

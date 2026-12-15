@@ -596,3 +596,19 @@ def test_annotation_exchange_menu(app,tmp_path):
         assert rows==c.rois
     finally:
         w.close()
+
+
+def test_ssi_gui_worker(app):
+    import threading
+    w=MainWindow()
+    try:
+        main=threading.get_ident()
+        assert w.ssi_task(threading.get_ident)!=main
+        def fail():
+            raise ValueError("mock error")
+        with pytest.raises(ValueError,match="mock error"):
+            w.ssi_task(fail)
+        menu=next(m for m in w.menuBar().actions() if m.text()=="标注交换").menu()
+        assert any("SSI 只读" in a.text() for a in menu.actions())
+    finally:
+        w.close()

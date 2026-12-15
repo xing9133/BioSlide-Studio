@@ -90,6 +90,14 @@ def read_caseviewer(path,info,*,sx=1.,sy=1.,dx=0.,dy=0.):
             issues.append(f"第{i+1}项 {name[:80]}：{exc}")
     return accepted,issues
 
+def same_vertices(a,b,tol=1e-6):
+    a=tuple(a.legacy_points or a.corners())
+    b=tuple(b.legacy_points or b.corners())
+    if len(a)!=len(b):
+        return False
+    return any(all(math.dist(p,seq[(i+j)%len(seq)])<=tol for i,p in enumerate(a))
+               for seq in (b,b[::-1]) for j,q in enumerate(seq) if math.dist(a[0],q)<=tol)
+
 def merge_reviewed(existing,incoming,info):
     """Idempotent for exact source file and transform. Never overwrite edits."""
     result=list(existing)
@@ -97,10 +105,23 @@ def merge_reviewed(existing,incoming,info):
     for r in incoming:
         if not r.legacy_source or not fits(r,info):
             raise ValueError("invalid historical exclusion")
+        if r.exchange_uid:
+            matches=[old for old in result if r.exchange_uid in (old.uid,old.exchange_uid)]
+            if matches:
+                if len(matches)!=1 or not same_vertices(matches[0],r,tol=1.0):
+                    raise ValueError("交换标注ID匹配但坐标冲突；请核对，未覆盖")
+                old=matches[0]
+                if (r.group,r.note)!=(old.group,old.note) or r.label not in (old.label,"ROI "+old.uid[:8]):
+                    raise ValueError("交换标注ID匹配但文字属性冲突；未覆盖本地标注")
+                continue
         if r.uid in ids:
             old=ids[r.uid]
-            if old.legacy_points!=r.legacy_points or old.corners()!=r.corners():
+            if not same_vertices(old,r) or old.corners()!=r.corners():
                 raise ValueError("同一历史标注已存在，但坐标变换不同；未覆盖")
+            continue
+        # Unknown external identity: do not silently discard a distinct historical note.
+        matches=[old for old in result if same_vertices(old,r)]
+        if matches and any((old.group,old.label,old.note)==(r.group,r.label,r.note) for old in matches):
             continue
         result.append(r)
         ids[r.uid]=r
