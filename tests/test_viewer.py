@@ -695,3 +695,15 @@ def test_roi_metrics_and_batch_buttons(app):
         assert any("周长CSV" in n for n in names)
     finally:
         w.close()
+
+
+def test_dual_analysis_menu(app):
+    w=MainWindow()
+    try:
+        menu=next(a.menu() for a in w.menuBar().actions() if a.text()=="科研定量")
+        labels=[a.text() for a in menu.actions()]
+        assert any("BioImage Quant Pro" in s for s in labels)
+        assert any("BioImage Adaptive Lab" in s for s in labels)
+        assert not any("自动" in s for s in labels)
+    finally:
+        w.close()

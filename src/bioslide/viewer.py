@@ -20,6 +20,7 @@ from .annotation_exchange import export_geojson, read_geojson, export_portable, 
 from dataclasses import replace
 import json
 from .roi_export import export_bundle,export_batch,channel_aliases
+from .analysis_bridge import ENGINES,prepare_handoff,verify_handoff
 from .display_recipe import BrightfieldStyle, adjust_rgb, make_recipe, parse_recipe
 from .fluorescence import default_styles, compose, ChannelStyle, sample_histogram
 from .reader import SyntheticReader, Region
@@ -1313,6 +1314,12 @@ class MainWindow(QMainWindow):
                                ("历史裁剪图片反向定位",self.relocate_crop)):
             action=history_menu.addAction(title)
             action.triggered.connect(callback)
+        analysis_menu=self.menuBar().addMenu("科研定量")
+        for engine in ENGINES:
+            action=analysis_menu.addAction("发送ROI至 "+ENGINES[engine]["name"]+"…")
+            action.triggered.connect(lambda checked=False,e=engine:self.analysis_handoff(e))
+        action=analysis_menu.addAction("核验定量交接包…")
+        action.triggered.connect(self.check_analysis_handoff)
         color_menu=self.menuBar().addMenu("调色方案")
         for title,callback in (("保存当前方案",self.export_recipe),("导入并应用方案",self.import_recipe),
                                ("同步至列表内切片",self.sync_batch),("清除待同步任务",self.clear_batch)):
@@ -1774,6 +1781,112 @@ class MainWindow(QMainWindow):
             "是否已核对所有旧标注，或确认此切片没有需要保护的历史区域？未导入的标注无法参与防重复。确认后仅本次打开允许新增ROI。") == QMessageBox.StandardButton.Yes:
             c.history_reviewed=True
             self.roi_panel.history_note.setText("历史状态已由用户确认（本次打开有效）")
+
+    def check_analysis_handoff(self):
+        folder=QFileDialog.getExistingDirectory(self,"选择已有定量交接包")
+        if not folder:
+            return
+        try:
+            meta=self.ssi_task(lambda:verify_handoff(folder),"正在核验交接图像哈希…")
+            QMessageBox.information(self,"交接文件完整",f"目标：{ENGINES[meta['engine']]['name']}；{len(meta['fields'])} 个视野。文件完整不代表算法已验证。")
+        except Exception as exc:
+            QMessageBox.warning(self,"交接包核验失败",str(exc))
+
+    def analysis_handoff(self,engine):
+        c=self.canvas
+        if c.reader is None or self.active_path is None or not self._roi_archive_valid:
+            QMessageBox.warning(self,"不能交接","请打开真实切片并先解决归档冲突")
+            return
+        if not c.history_reviewed:
+            QMessageBox.warning(self,"历史状态未核对","请先核对旧标注，避免重复使用区域")
+            return
+        eligible=[(i,r) for i,r in enumerate(c.rois) if not r.legacy_source and r.angle==0]
+        if not eligible:
+            self.statusBar().showMessage("无可交接的无旋转新ROI",5000)
+            return
+        dialog=QDialog(self)
+        dialog.setWindowTitle("定量交接 · "+ENGINES[engine]["name"])
+        layout=QVBoxLayout(dialog)
+        hint=QLabel("仅交接原始数据，不自动运行算法。每个ROI是一个视野，独立生物学重复由你在目标软件中指定。旋转及历史保护区不可交接。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        items=QListWidget()
+        for i,r in eligible:
+            item=QListWidgetItem(f"ROI {i+1} · {r.group or '未分组'} · {r.label} · {r.width}×{r.height} · 已导出{r.export_count}次")
+            item.setData(Qt.ItemDataRole.UserRole,i)
+            item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if i==c.selected_roi else Qt.CheckState.Unchecked)
+            items.addItem(item)
+        layout.addWidget(items)
+        all_button=QPushButton("勾选全部未导出ROI")
+        all_button.clicked.connect(lambda:[items.item(i).setCheckState(Qt.CheckState.Unchecked if r.export_count else Qt.CheckState.Checked) for i,(_,r) in enumerate(eligible)])
+        layout.addWidget(all_button)
+        form=QFormLayout()
+        mode=QComboBox()
+        mode.addItem("请选择输入类型",None)
+        mode.addItem("原始8/16-bit独立荧光通道","native-yx")
+        mode.addItem("原始/解码RGB8明场（未调色）","decoded-rgb8")
+        form.addRow("分析输入",mode)
+        from .roi_archive import archive_key
+        key=archive_key(self.active_path,c.reader)
+        old=self.export_aliases.get(key,channel_aliases(c.reader.info))
+        fields=[]
+        for i,name in enumerate(c.reader.info.channels):
+            field=QLineEdit(old[i])
+            field.setMaxLength(40)
+            form.addRow(f"C{i+1:02d} · {name}",field)
+            fields.append(field)
+        layout.addLayout(form)
+        limit=QLabel(f"单视野交接上限：{ENGINES[engine]['max_pixels']:,}像素。不自动缩小或降位深。")
+        limit.setWordWrap(True)
+        layout.addWidget(limit)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:
+            return
+        selected=tuple(c.rois[items.item(i).data(Qt.ItemDataRole.UserRole)] for i in range(items.count()) if items.item(i).checkState()==Qt.CheckState.Checked)
+        if not selected or mode.currentData() is None:
+            QMessageBox.warning(self,"未选择","请明确选择ROI及输入类型")
+            return
+        if any(r.export_count for r in selected) and QMessageBox.question(self,"重复交接","包含已导出区域。请确认这是有意再次分析，不作为新增独立样本。")!=QMessageBox.StandardButton.Yes:
+            return
+        try:
+            aliases=channel_aliases(c.reader.info,[f.text().strip() for f in fields])
+            from .analysis_bridge import validate
+            validate(c.reader,selected,engine,mode.currentData(),aliases)
+        except ValueError as exc:
+            QMessageBox.warning(self,"输入不兼容",str(exc))
+            return
+        parent=QFileDialog.getExistingDirectory(self,"选择交接包保存目录")
+        if not parent:
+            return
+        from uuid import uuid4
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        target=Path(parent)/(Path(self.source).stem+"_"+engine+"_"+uuid4().hex[:12])
+        source=self.active_path
+        input_mode=mode.currentData()
+        reader=c.reader
+        c.external_read=True
+        c.timer.stop()
+        c.wait_for_read()
+        try:
+            self.ssi_task(lambda:prepare_handoff(reader,selected,target,source=source,engine=engine,mode=input_mode,aliases=aliases),
+                          "正在提取分析用原始ROI；不会运行算法或修改源文件。")
+            self.export_aliases[key]=aliases
+            for roi in selected:
+                c.mark_exported(roi.uid)
+            if QMessageBox.question(self,"交接包已生成",
+                 f"目标：{ENGINES[engine]['name']}；{len(selected)} 个视野。\n请在目标工作站手动导入图像并选择算法。\n是否打开交接目录？") == QMessageBox.StandardButton.Yes:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        except Exception as exc:
+            QMessageBox.warning(self,"交接未完成",str(exc))
+        finally:
+            c.external_read=False
+            c.refresh()
+            self.navigator.rebuild()
 
     def export_measurements(self):
         from .roi_measurements import write_roi_csv
