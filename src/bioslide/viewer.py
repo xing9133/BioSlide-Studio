@@ -22,6 +22,7 @@ import json
 from .roi_export import export_bundle,export_batch,channel_aliases
 from .analysis_bridge import ENGINES,prepare_handoff,verify_handoff
 from . import result_registry
+from . import measurements as measure
 from .display_recipe import BrightfieldStyle, adjust_rgb, make_recipe, parse_recipe
 from .fluorescence import default_styles, compose, ChannelStyle, sample_histogram
 from .reader import SyntheticReader, Region
@@ -69,6 +70,7 @@ class SlideCanvas(QWidget):
     overview_ready=Signal(object,str)
     histogram_ready=Signal(int,object,str)
     rois_changed=Signal()
+    measurements_changed=Signal()
     roi_notice=Signal(str)
 
     def __init__(self,parent=None):
@@ -91,6 +93,10 @@ class SlideCanvas(QWidget):
         self.message=""
         self._drag=None
         self.rois=[]
+        self.measurements=[]
+        self.measure_points=[]
+        self.measure_visible=True
+        self.measure_valid=True
         self.history_preview=[]
         self.history_reviewed=True
         self.next_group=""
@@ -127,6 +133,10 @@ class SlideCanvas(QWidget):
             self.reader.close()
         self.reader=reader
         self.result_overlay=None
+        self.measurements=[]
+        self.measure_points=[]
+        self.measure_valid=True
+        self.measurements_changed.emit()
         self.history_preview=[]
         self.rois=[]
         self.selected_roi=-1
@@ -393,14 +403,65 @@ class SlideCanvas(QWidget):
             self._future=self._executor.submit(read_preview,reader,region,channels,self.fluorescence,self.brightfield)
 
     def configure_roi(self,mode,width=512,height=512,angle=0):
-        if mode not in ("pan","free","pixels","micrometres"):
+        if mode not in ("pan","free","pixels","micrometres","measure-line","measure-polygon"):
             raise ValueError("unknown ROI mode")
+        if mode!=self.roi_mode:self.measure_points=[]
         self.roi_mode=mode
         self.roi_width,self.roi_height,self.roi_angle=width,height,angle
         self.roi_start=self.roi_end=None
         self._drag=None
         self.unsetCursor()
         self.update()
+
+    def add_measurement_point(self,point):
+        if not self.measure_valid or self.reader is None:
+            raise ValueError("测量归档存在冲突或无切片")
+        x,y=point.x(),point.y()
+        lv=self.reader.info.levels[0]
+        if not (0<=x<=lv.width and 0<=y<=lv.height):raise ValueError("测量点超出切片")
+        if len(self.measure_points)>=measure.MAX_POINTS:raise ValueError("顶点最多256个")
+        p=(x,y)
+        if p in self.measure_points:raise ValueError("顶点重复")
+        self.measure_points.append(p)
+        if self.roi_mode=="measure-line" and len(self.measure_points)==2:
+            self.finish_measurement()
+        self.update()
+
+    def finish_measurement(self):
+        if self.reader is None or not self.measure_valid:raise ValueError("测量归档不可写")
+        if len(self.measurements)>=measure.MAX_RECORDS:raise ValueError("每张切片最多500条测量")
+        kind="line" if self.roi_mode=="measure-line" else "polygon"
+        row=measure.Measurement(kind,tuple(self.measure_points),group=self.next_group)
+        measure.validate([row],self.reader.info)
+        self.measurements.append(row)
+        self.measure_points=[]
+        self.measurements_changed.emit()
+        self.roi_notice.emit("测量已记录："+measure.summary(row,self.reader.info))
+        self.update()
+
+    def keyPressEvent(self,event):
+        if event.key()==Qt.Key.Key_Escape and self.measure_points:
+            self.measure_points=[]
+            self.update();event.accept();return
+        if event.key() in (Qt.Key.Key_Return,Qt.Key.Key_Enter) and self.roi_mode=="measure-polygon":
+            try:self.finish_measurement()
+            except ValueError as exc:self.error.emit(str(exc))
+            event.accept();return
+        super().keyPressEvent(event)
+
+    def draw_measurements(self,p):
+        if self.measure_visible:
+            for i,row in enumerate(self.measurements,1):
+                points=QPolygonF([self.screen_at(QPointF(*q)) for q in row.points])
+                p.setPen(QPen(QColor("#f5a65b"),2))
+                if row.kind=="line":p.drawPolyline(points)
+                else:p.drawPolygon(points)
+                p.drawText(points[0]+QPointF(4,14),f"M{i} · {row.label or measure.summary(row,self.reader.info)}")
+        if self.measure_points:
+            points=QPolygonF([self.screen_at(QPointF(*q)) for q in self.measure_points])
+            p.setPen(QPen(QColor("#ffdd66"),2,Qt.PenStyle.DashLine))
+            p.drawPolyline(points)
+            for q in points:p.drawEllipse(q,3,3)
 
     def add_roi(self,roi,*,allow_overlap=False):
         if self.reader is None or not fits(roi,self.reader.info):
@@ -493,6 +554,7 @@ class SlideCanvas(QWidget):
                     p.restore()
             p.restore()
             self.draw_rois(p)
+            self.draw_measurements(p)
             self.draw_scale(p)
             if self.message:
                 p.setPen(QColor("#f5ce8c"))
@@ -559,6 +621,18 @@ class SlideCanvas(QWidget):
             event.accept()
 
     def mousePressEvent(self,event):
+        if self.reader is not None and self.roi_mode.startswith("measure-"):
+            if event.button()==Qt.MouseButton.LeftButton:
+                self.setFocus(Qt.FocusReason.MouseFocusReason)
+                try:self.add_measurement_point(self.image_at(event.position()))
+                except ValueError as exc:
+                    if self.roi_mode=="measure-line" and len(self.measure_points)>=2:self.measure_points=[]
+                    self.error.emit(str(exc));self.update()
+                event.accept();return
+            if event.button()==Qt.MouseButton.RightButton and self.roi_mode=="measure-polygon":
+                try:self.finish_measurement()
+                except ValueError as exc:self.error.emit(str(exc))
+                event.accept();return
         if self.reader is not None and self.roi_mode!="pan" and event.button()==Qt.MouseButton.LeftButton:
             try:
                 if not self.history_reviewed:
@@ -1000,7 +1074,8 @@ class ROIPanel(QWidget):
         layout=QVBoxLayout(self)
         self.mode=QComboBox()
         for label,mode in (("浏览 / 平移","pan"),("自由矩形（拖动）","free"),
-                           ("固定像素尺寸（点击中心）","pixels"),("固定物理尺寸（点击中心）","micrometres")):
+                           ("固定像素尺寸（点击中心）","pixels"),("固定物理尺寸（点击中心）","micrometres"),
+                           ("测量直线（点击两点）","measure-line"),("测量多边形（右键或Enter结束）","measure-polygon")):
             self.mode.addItem(label,mode)
         layout.addWidget(self.mode)
         form=QFormLayout()
@@ -1188,6 +1263,7 @@ class MainWindow(QMainWindow):
         self.project_relinked=set()
         self._restoring_rois=False
         self._roi_archive_valid=True
+        self._measurement_source=None
         self.batch_pending={}
         self.settings=settings if settings is not None else QSettings('BioSlideStudio','BioSlideStudio')
         self.remember_views=self.settings.value('remember_views',False,type=bool)
@@ -1287,6 +1363,7 @@ class MainWindow(QMainWindow):
         self.history_issues=[]
         self.relocation_pending=False
         self.canvas.rois_changed.connect(self.save_roi_annotations)
+        self.canvas.measurements_changed.connect(self.save_measurements)
         self.canvas.roi_notice.connect(lambda msg:self.roi_panel.archive_note.setText(msg))
         rdock=QDockWidget("ROI 裁剪",self)
         rdock.setWidget(self.roi_panel)
@@ -1313,6 +1390,13 @@ class MainWindow(QMainWindow):
                                ("重新关联项目切片…",self.relink_project_file)):
             action=project_menu.addAction(title)
             action.triggered.connect(callback)
+        measurement_menu=self.menuBar().addMenu("测量")
+        for title,callback in (("直线距离",lambda:self.choose_measurement_mode("measure-line")),
+                               ("多边形面积 / 周长",lambda:self.choose_measurement_mode("measure-polygon")),
+                               ("查看 / 编辑测量记录…",self.manage_measurements),
+                               ("导出自由测量CSV…",self.export_free_measurements),
+                               ("显示 / 隐藏测量",self.toggle_measurements)):
+            action=measurement_menu.addAction(title);action.triggered.connect(callback)
         history_menu=self.menuBar().addMenu("标注交换")
         for title,callback in (("导入历史XML / GeoJSON",self.import_history),
                                ("导出GeoJSON（第三方交换）",self.save_geojson),
@@ -1350,6 +1434,88 @@ class MainWindow(QMainWindow):
             action=color_menu.addAction(title)
             action.triggered.connect(callback)
 
+    def choose_measurement_mode(self,mode):
+        self.roi_panel.mode.setCurrentIndex(self.roi_panel.mode.findData(mode))
+        self.canvas.setFocus()
+        self.statusBar().showMessage("点击两点完成直线；多边形逐点点击，右键或Enter结束；Esc取消未完成测量",8000)
+
+    def toggle_measurements(self):
+        self.canvas.measure_visible=not self.canvas.measure_visible
+        self.canvas.update()
+
+    def save_measurements(self):
+        if self._restoring_rois or self.active_path is None or self.canvas.reader is None or not self.canvas.measure_valid:
+            return
+        try:
+            from .roi_archive import source_signature
+            sig=source_signature(self.active_path,self.canvas.reader)
+            if sig!=self._measurement_source:raise ValueError("源文件发生变化，禁止覆盖测量档案")
+            rows=measure.encode(self.canvas.measurements,self.canvas.reader.info)
+            self.settings.setValue(measure.key(sig),json.dumps(rows,ensure_ascii=False,allow_nan=False))
+            self.settings.sync()
+            if self.settings.status()!=QSettings.Status.NoError:raise OSError("测量保存失败")
+            if rows and self._roi_archive_valid:self.save_roi_annotations()
+        except Exception as exc:
+            self.canvas.measure_valid=False
+            self.statusBar().showMessage("测量未保存："+str(exc),10000)
+
+    def restore_measurements(self,path,reader):
+        self._measurement_source=None
+        self.canvas.measure_valid=True
+        self.canvas.measurements=[]
+        if path is None:return
+        try:
+            from .roi_archive import source_signature
+            self._measurement_source=source_signature(path,reader)
+            raw=self.settings.value(measure.key(self._measurement_source),"[]")
+            self.canvas.measurements=measure.decode(json.loads(raw),reader.info)
+        except Exception as exc:
+            self.canvas.measure_valid=False
+            self.statusBar().showMessage("测量档案读取失败，禁止覆盖："+str(exc),10000)
+
+    def manage_measurements(self):
+        c=self.canvas
+        if c.reader is None:return
+        dialog=QDialog(self);dialog.setWindowTitle("自由测量记录")
+        layout=QVBoxLayout(dialog);items=QListWidget();layout.addWidget(items)
+        def refresh():
+            items.clear()
+            for i,r in enumerate(c.measurements,1):
+                items.addItem(f"M{i} · {r.group} · {r.label} · "+measure.summary(r,c.reader.info))
+        def locate():
+            i=items.currentRow()
+            if 0<=i<len(c.measurements):
+                pts=c.measurements[i].points
+                c.center=QPointF(sum(x for x,y in pts)/len(pts),sum(y for x,y in pts)/len(pts));c.refresh()
+        def edit():
+            i=items.currentRow()
+            if not c.measure_valid or not 0<=i<len(c.measurements):return
+            r=c.measurements[i];d=QDialog(dialog);d.setWindowTitle("测量标注");form=QFormLayout(d)
+            fields=[]
+            for title,value,n in (("组别",r.group,80),("名称",r.label,120),("备注",r.note,500)):
+                f=QLineEdit(value);f.setMaxLength(n);fields.append(f);form.addRow(title,f)
+            b=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+            b.accepted.connect(d.accept);b.rejected.connect(d.reject);form.addRow(b)
+            if d.exec()==QDialog.DialogCode.Accepted:
+                c.measurements[i]=replace(r,group=fields[0].text(),label=fields[1].text(),note=fields[2].text())
+                c.measurements_changed.emit();c.update();refresh()
+        def remove():
+            i=items.currentRow()
+            if c.measure_valid and 0<=i<len(c.measurements) and QMessageBox.question(dialog,"删除","删除所选测量记录？")==QMessageBox.StandardButton.Yes:
+                c.measurements.pop(i);c.measurements_changed.emit();c.update();refresh()
+        for title,fn in (("定位",locate),("编辑组别 / 备注",edit),("删除",remove),("关闭",dialog.accept)):
+            b=QPushButton(title);b.clicked.connect(fn);layout.addWidget(b)
+        items.itemActivated.connect(lambda item:locate())
+        refresh();dialog.exec()
+
+    def export_free_measurements(self):
+        c=self.canvas
+        if c.reader is None or not c.measurements:return
+        path,_=QFileDialog.getSaveFileName(self,"导出自由测量","","CSV (*.csv)")
+        if path:
+            try:measure.write_csv(path,c.measurements,c.reader.info,self.source)
+            except Exception as exc:QMessageBox.warning(self,"测量未导出",str(exc))
+
     def project_entries(self):
         self.save_active_view()
         # Include pending/missing sources even if not on the currently accessible list.
@@ -1380,10 +1546,16 @@ class MainWindow(QMainWindow):
             arc=entry["archive"]
             if arc is None or any(entry is pending for pending in self.project_pending.values()):
                 continue
+            if entry["path"]==self.active_path and not self.canvas.measure_valid:
+                raise ValueError("当前测量档案存在冲突")
+            measured=json.loads(self.settings.value(measure.key(arc["source"]),"[]"))
+            if measured:
+                measure.decode(measured,project._info(arc["source"]))
+                entries[i]={**entries[i],"measurements":measured}
             raw=self.settings.value(result_registry.index_key(arc["source"]),"[]")
             refs=result_registry.validate_receipts(json.loads(raw),arc["source"],allow_detached=True)
             if refs:
-                entries[i]={**entry,"result_receipts":refs}
+                entries[i]={**entries[i],"result_receipts":refs}
         return entries
 
     def save_project_file(self):
@@ -1479,6 +1651,8 @@ class MainWindow(QMainWindow):
             return
         try:
             rows,view,recipe=project.restore_entry(entry,path,reader,self.canvas.rois,relinked=path in self.project_relinked)
+            if not self.canvas.measure_valid:raise ValueError("测量档案存在冲突")
+            measured=measure.merge(self.canvas.measurements,measure.decode(entry.get("measurements",[]),reader.info),reader.info)
             # Preflight result-reference merge before changing live ROI state.
             refs=result_registry.merge_receipts(self.result_receipts(),entry.get("result_receipts",[]))
             from .roi_archive import source_signature
@@ -1486,6 +1660,7 @@ class MainWindow(QMainWindow):
             if refs:
                 self.save_result_receipts(refs)
             self.canvas.rois=rows
+            self.canvas.measurements=measured
             self.states.pop(path,None)
             if view is not None:
                 x,y,zoom,angle,channels,fx,fy=decode_view(path,reader,view,self.canvas.devicePixelRatioF())
@@ -2546,10 +2721,12 @@ class MainWindow(QMainWindow):
             self.canvas.set_reader(reader)
             self.canvas.allow_overlap_once=False
             self.restore_roi_annotations(path_key,reader)
+            self.restore_measurements(path_key,reader)
             self.restore_project_entry(path_key,reader)
             self.canvas.rois_changed.emit()
         finally:
             self._restoring_rois=False
+        if self._roi_archive_valid:self.save_measurements()
         self.roi_panel.mode.setCurrentIndex(0)
         self.roi_panel.apply()
         self.scan_history(path_key)

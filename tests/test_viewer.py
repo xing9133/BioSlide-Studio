@@ -735,3 +735,37 @@ def test_project_result_receipts_restore(app,tmp_path):
         assert other.project_entries()[0]["result_receipts"]==refs
     finally:
         other.close()
+
+
+def test_free_measurement_gui_and_project(app,tmp_path):
+    from PySide6.QtCore import QSettings,Qt,QPoint
+    from PySide6.QtTest import QTest
+    from bioslide.project_archive import save_project,load_project
+    from bioslide.measurements import metrics
+    path=tmp_path/"a.tif"
+    tifffile.imwrite(path,np.zeros((100,100),dtype=np.uint16),tile=(16,16))
+    w=MainWindow(settings=QSettings(str(tmp_path/"one.ini"),QSettings.Format.IniFormat))
+    w.show()
+    try:
+        w.add_paths([path]);w.open_path(path);c=w.canvas
+        c.set_angle(37);c.toggle_flip("x")
+        w.choose_measurement_mode("measure-line")
+        for point in (QPointF(30,30),QPointF(60,70)):
+            c.add_measurement_point(c.image_at(c.screen_at(point)))
+        assert metrics(c.measurements[0],c.reader.info)["length_px"]==pytest.approx(50)
+        w.choose_measurement_mode("measure-polygon")
+        for point in ((10,10),(20,10),(20,20),(10,20)):
+            c.add_measurement_point(QPointF(*point))
+        c.finish_measurement()
+        assert len(c.measurements)==2
+        c.add_measurement_point(QPointF(5,5))
+        QTest.keyClick(c,Qt.Key.Key_Escape)
+        assert not c.measure_points
+        f=tmp_path/"study.bioslide";save_project(f,w.project_entries())
+    finally:w.close()
+    other=MainWindow(settings=QSettings(str(tmp_path/"two.ini"),QSettings.Format.IniFormat))
+    try:
+        other.import_project_entries(load_project(f));other.open_path(path)
+        assert len(other.canvas.measurements)==2
+        assert metrics(other.canvas.measurements[1],other.canvas.reader.info)["area_px2"]==100
+    finally:other.close()

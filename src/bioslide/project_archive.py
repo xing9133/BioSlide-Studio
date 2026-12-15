@@ -12,6 +12,7 @@ from .preferences import encode_view,decode_view,signature
 from .display_recipe import parse_recipe
 from .open_slide import select_backend
 from .result_registry import validate_receipts
+from . import measurements as measure
 
 MAX_SLIDES=500
 MAX_BYTES=64*1024*1024
@@ -38,7 +39,7 @@ def _info(sig):
                      sig["pixel_size_x_um"],sig["pixel_size_y_um"])
 
 def validate_entry(entry):
-    if not isinstance(entry,dict) or not {"path","archive","view","recipe"}<=set(entry) or set(entry)-{"path","archive","view","recipe","result_receipts"}:
+    if not isinstance(entry,dict) or not {"path","archive","view","recipe"}<=set(entry) or set(entry)-{"path","archive","view","recipe","result_receipts","measurements"}:
         raise ValueError("invalid project slide")
     path=entry["path"]
     if not isinstance(path,str) or not path or len(path)>8192:
@@ -46,13 +47,14 @@ def validate_entry(entry):
     select_backend(path)
     arc=entry["archive"]
     if arc is None:
-        if entry["view"] is not None or entry["recipe"] is not None or entry.get("result_receipts",[]):
+        if entry["view"] is not None or entry["recipe"] is not None or entry.get("result_receipts",[]) or entry.get("measurements",[]):
             raise ValueError("unverified project entry has view or recipe")
         return
     if not isinstance(arc,dict) or arc.get("version")!=1 or arc["source"].get("path")!=path:
         raise ValueError("invalid project archive")
     info=_info(arc["source"])
     validate_receipts(entry.get("result_receipts",[]),arc["source"],allow_detached=True)
+    measure.decode(entry.get("measurements",[]),info)
     if not isinstance(arc["rois"],list) or len(arc["rois"])>500:
         raise ValueError("invalid project ROI list")
     geometry([ROI(**r) for r in arc["rois"]],info)
