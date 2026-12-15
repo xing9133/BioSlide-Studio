@@ -1207,3 +1207,65 @@ def test_mask_opacity_slider_live_and_cancel(app):
         assert w.canvas.result_opacity==original
     finally:
         w.close()
+
+
+def test_compact_slide_rail_and_independent_panel_toggles(app,tmp_path):
+    from PySide6.QtTest import QTest
+    from PySide6.QtCore import QSettings
+    w=MainWindow(settings=QSettings(str(tmp_path/"rail.ini"),QSettings.Format.IniFormat))
+    w.resize(1366,768)
+    w.show()
+    QTest.qWait(100)
+    try:
+        paths=[]
+        for i in range(8):
+            path=tmp_path/f"sample-{i}.tif"
+            tifffile.imwrite(path,np.zeros((64,64),dtype=np.uint16),tile=(16,16))
+            paths.append(path)
+        w.add_paths(paths[:1])
+        QTest.qWait(100)
+        assert w.files.count()==1 and w.files.height()<=85
+        assert w.navigator.height()<=240
+        assert w.slide_filter.isHidden()
+        w.add_paths(paths[1:])
+        QTest.qWait(100)
+        assert w.files.count()==8 and not w.slide_filter.isHidden()
+        w.slide_filter.setText("sample-5")
+        QTest.qWait(50)
+        assert sum(not w.files.item(i).isHidden() for i in range(8))==1
+        assert w.files.height()<=85
+        w.slide_filter.clear()
+        w.file_toggle.setChecked(True)
+        assert w.files.isHidden() and not w.navigator.isHidden()
+        w.file_toggle.setChecked(False)
+        QTest.qWait(50)
+        assert not w.files.isHidden()
+        before=w.canvas.width()
+        w.left_toggle.trigger()
+        QTest.qWait(50)
+        assert w._left_dock.isHidden() and w.canvas.width()>before
+        w.left_toggle.trigger()
+        QTest.qWait(50)
+        assert not w._left_dock.isHidden()
+        before=w.canvas.width()
+        w.right_toggle.setChecked(False)
+        QTest.qWait(50)
+        assert all(d.isHidden() for d in w._work_docks[1:])
+        assert w.canvas.width()>before
+        w.right_toggle.setChecked(True)
+        QTest.qWait(50)
+        assert not w._fluorescence_dock.isHidden()
+        w.reset_workspace()
+        QTest.qWait(50)
+        assert not w._left_dock.isHidden()
+        w.open_path(paths[0])
+        w.canvas.add_roi(fixed_roi_for_rail(w.canvas))
+        assert "ROI 1" in w.current_slide_summary.text()
+        assert "待导出 1" in w.current_slide_summary.text()
+    finally:
+        w.close()
+
+
+def fixed_roi_for_rail(canvas):
+    from bioslide.roi import fixed_roi
+    return fixed_roi(32,32,16,16,0,"pixels",canvas.reader.info)
