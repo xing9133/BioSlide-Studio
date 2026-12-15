@@ -116,6 +116,34 @@ def annotate(a,roi,info,label,scale):
             draw.text((5,4),text,font=font,fill="white")
     return im,record
 
+def display_specs(info,styles=None,channels=(0,),aliases=None):
+    """Single source of truth for preview and exported display image choices."""
+    from dataclasses import replace
+    aliases=channel_aliases(info,aliases)
+    defaults=default_styles(info.channels,info.dtype)
+    selected=tuple(styles) if styles is not None else defaults
+    if len(selected)!=len(info.channels):raise ValueError("style channel count mismatch")
+    specs=[(f"C{i+1:02d}",(i,),(replace(s,enabled=True),),aliases[i],False) for i,s in enumerate(selected)]
+    if styles is not None:
+        indices=tuple(i for i,s in enumerate(styles) if s.enabled)
+        specs.append(("Merge",indices,tuple(styles[i] for i in indices),"Merge",False))
+    elif tuple(channels)==(0,1,2):
+        ss=tuple(replace(defaults[i],color=tuple(255 if k==i else 0 for k in range(3))) for i in range(3))
+        specs.append(("RGB",(0,1,2),ss,"RGB",True))
+    else:
+        i=channels[0]
+        specs.append(("Gray",(i,),(replace(defaults[i],color=(255,255,255)),),"Gray",False))
+    return specs
+
+def preview_display(reader,roi,name,*,styles=None,channels=(0,),aliases=None,
+                    brightfield=None,scale=True,labels=True,cancel=None):
+    if roi.legacy_source or not fits(roi,reader.info):raise ValueError("无效ROI")
+    spec=next((s for s in display_specs(reader.info,styles,channels,aliases) if s[0]==name),None)
+    if spec is None:raise ValueError("无效预览通道")
+    _,indices,ss,label,rgb=spec
+    a=render_display(reader,roi,indices,ss,cancel,brightfield,rgb)
+    return annotate(a,roi,reader.info,label if labels else "",scale)
+
 def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fmt="png",
                   scale=True,labels=True,bigtiff=False,styles=None,brightfield=None,
                   channels=(0,),cancel=None,aliases=None,expected_source=None):
@@ -162,17 +190,8 @@ def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fm
                 digest=hashlib.file_digest(stream,"sha256").hexdigest()
             files.append({"file":fn,"kind":"display_rgb8","channels":list(indices),"scale_bar":bar,"requested_label":label if labels else "","sha256":digest})
         if display:
-            for i,s in enumerate(selected):
-                save_display(f"C{i+1:02d}",(i,),(replace(s,enabled=True),),aliases[i])
-            if styles is not None:
-                indices=tuple(i for i,s in enumerate(styles) if s.enabled)
-                save_display("Merge",indices,tuple(styles[i] for i in indices),"Merge")
-            elif tuple(channels)==(0,1,2):
-                ss=tuple(replace(defaults[i],color=tuple(255 if k==i else 0 for k in range(3))) for i in range(3))
-                save_display("RGB",(0,1,2),ss,"RGB",True)
-            else:
-                i=channels[0]
-                save_display("Gray",(i,),(replace(defaults[i],color=(255,255,255)),),"Gray")
+            for name,indices,ss,label,rgb in display_specs(info,styles,channels,aliases):
+                save_display(name,indices,ss,label,rgb)
         check_cancel(cancel)
         manifest={"version":1,"source":str(source),"source_format":info.source_format,
                   "pixel_semantics":getattr(reader,"pixel_semantics","native-reader"),
