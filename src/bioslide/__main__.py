@@ -1,38 +1,33 @@
-"""Inspect a slide and optionally read a native ROI."""
+"""Inspect a slide and optionally read a bounded ROI."""
 import argparse
 import json
 from dataclasses import asdict
 from .reader import Region
-from .tiff_reader import MappedTiffReader
+from .open_slide import open_slide,select_backend
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("path")
-    parser.add_argument("--backend", choices=["tiff", "bioformats"], default="tiff")
-    parser.add_argument("--jar")
-    parser.add_argument("--series", type=int)
-    parser.add_argument("--z", type=int)
-    parser.add_argument("--t", type=int)
-    parser.add_argument("--roi", type=int, nargs=5, metavar=("LEVEL","X","Y","W","H"))
-    args = parser.parse_args()
-    if args.backend == "bioformats":
-        if any(v is None for v in (args.jar,args.series,args.z,args.t)):
-            parser.error("Bio-Formats requires --jar --series --z --t")
-        from .bioformats_reader import BioFormatsReader
-        reader = BioFormatsReader(args.path, jar=args.jar, series=args.series, z=args.z, t=args.t)
-    else:
-        reader = MappedTiffReader(args.path)
-    with reader:
-        data = asdict(reader.info)
-        if args.backend == "bioformats":
-            data.update(backend_version=reader.backend_version, series_count=reader.series_count,
-                        size_z=reader.size_z, size_t=reader.size_t, used_files=reader.used_files)
-        if args.roi:
-            pixels = reader.read_region(Region(*args.roi))
-            data["roi"] = {"shape": list(pixels.shape), "dtype": str(pixels.dtype)}
-        print(json.dumps(data, indent=2, ensure_ascii=False))
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("path")
+    p.add_argument("--backend",choices=["auto","tiff","tiled-tiff","bioformats","openslide"],default="auto")
+    p.add_argument("--jar")
+    p.add_argument("--series",type=int)
+    p.add_argument("--z",type=int)
+    p.add_argument("--t",type=int)
+    p.add_argument("--roi",type=int,nargs=5,metavar=("LEVEL","X","Y","W","H"))
+    a=p.parse_args()
+    backend=select_backend(a.path) if a.backend=="auto" else a.backend
+    with open_slide(a.path,backend=backend,jar=a.jar,series=a.series,z=a.z,t=a.t) as r:
+        data=asdict(r.info)
+        data["backend"]=backend
+        if backend=="bioformats":
+            data.update(backend_version=r.backend_version,series_count=r.series_count,size_z=r.size_z,size_t=r.size_t,used_files=r.used_files)
+        if backend=="openslide":
+            data.update(backend_version=r.backend_version,pixel_semantics=r.pixel_semantics,objective_power=r.objective_power)
+        if a.roi:
+            pixels=r.read_region(Region(*a.roi))
+            data["roi"]={"shape":list(pixels.shape),"dtype":str(pixels.dtype)}
+        print(json.dumps(data,indent=2,ensure_ascii=False))
 
-
-if __name__ == "__main__":
+if __name__=="__main__":
     main()

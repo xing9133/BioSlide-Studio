@@ -4,16 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bioslide-studio"
-version = "0.2.1.dev0"
+version = "0.2.2.dev0"
 description = "CPU-first research whole-slide imaging toolkit"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["numpy>=1.26,<3", "tifffile>=2024.8.30,<2027"]
+dependencies = ["numpy>=1.26,<3", "tifffile>=2025.5.21,<2027"]
 
 [project.optional-dependencies]
 test = ["pytest>=8,<10"]
 bioformats = ["JPype1>=1.5,<2"]
 openslide = ["openslide-python>=1.4,<2", "openslide-bin>=4,<5"]
+tiled = ["zarr>=3,<4","imagecodecs>=2025.3.30,<2027"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
