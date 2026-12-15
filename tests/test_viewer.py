@@ -1050,3 +1050,66 @@ def test_roi_panel_simplified_controls_and_group_isolation(app,tmp_path):
         assert p.new_group.text()=="" and c.next_group==""
         assert p.group_pick.count()==1
     finally:w.close()
+
+
+def test_live_fluorescence_sliders_and_channel_switch(app):
+    from PySide6.QtTest import QTest
+    w=MainWindow()
+    w.show()
+    app.processEvents()
+    try:
+        w.attach(SyntheticReader(width=512,height=512),"synthetic slider exercise")
+        p=w.fluorescence_panel
+        p.mode.setChecked(True)
+        events=[]
+        p.changed.connect(events.append)
+        for n in (120,140,180,220):
+            p.window_sliders["gamma"].setValue(n)
+        assert not events
+        QTest.qWait(200)
+        assert len(events)==1 and p.styles[0].gamma==pytest.approx(2.2)
+        assert float(p.gamma.text())==pytest.approx(2.2)
+        p.window_sliders["high"].setValue(2000)
+        p.apply_slider_window()
+        p.window_sliders["low"].setValue(9000)
+        p.apply_slider_window()
+        assert p.styles[0].low<p.styles[0].high
+        p.gamma.setText("1.234")
+        p.apply_window()
+        assert p.styles[0].gamma==pytest.approx(1.234)
+        p.window_sliders["gamma"].setValue(300)
+        p.window_channel.setCurrentIndex(1)
+        QTest.qWait(200)
+        assert p.styles[0].gamma==pytest.approx(1.234)
+        assert p.styles[1].gamma==pytest.approx(1.)
+        p.reset_window()
+        assert p.window_sliders["gamma"].value()==100
+        drain(w.canvas)
+    finally:
+        w.close()
+
+
+def test_brightfield_sliders_sync_restore_and_preview(app):
+    from PySide6.QtTest import QTest
+    from bioslide.viewer import BrightfieldPanel
+    from bioslide.display_recipe import BrightfieldStyle
+    p=BrightfieldPanel()
+    p.setEnabled(True)
+    p.mode.setChecked(True)
+    events=[]
+    p.changed.connect(events.append)
+    for n in (20,30,40,50):
+        p.sliders["brightness"].setValue(n)
+    assert not events
+    QTest.qWait(200)
+    assert len(events)==1 and events[0].brightness==pytest.approx(.5)
+    assert p.controls["brightness"].value()==pytest.approx(.5)
+    p.controls["gamma"].setValue(1.73)
+    assert p.sliders["gamma"].value()==173
+    p.restore(BrightfieldStyle(),True)
+    assert p.sliders["brightness"].value()==0
+    assert p.sliders["gamma"].value()==100
+    before=len(events)
+    QTest.qWait(200)
+    assert len(events)==before
+    p.close()
