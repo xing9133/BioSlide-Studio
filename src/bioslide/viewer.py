@@ -1868,6 +1868,7 @@ class MainWindow(QMainWindow):
         self.right_toggle.setChecked(True)
         self.right_toggle.toggled.connect(self.toggle_right_panel)
         magbar.addAction(self.right_toggle)
+        magbar.addAction(self.compact_action)
         view_menu.addAction(self.right_toggle)
         for panel in (dock,fdock,bdock,rdock):
             panel.visibilityChanged.connect(self.sync_right_toggle)
@@ -1945,6 +1946,8 @@ class MainWindow(QMainWindow):
 
     def refresh_slide_list(self,*args):
         total=self.files.count()
+        if total<6 and self.slide_filter.text():
+            self.slide_filter.clear()
         self.slide_filter.setVisible(total>=6 and not self.file_toggle.isChecked())
         self.filter_slides(self.slide_filter.text())
         self.resize_slide_list()
