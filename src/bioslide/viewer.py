@@ -139,6 +139,10 @@ class SlideCanvas(QWidget):
         self.setMouseTracking(True)
         self.roi_hover=None
         self._roi_move=None
+        self._roi_transform=None
+        self.transform_enabled=False
+        self._space_pan=False
+        self._space_drag=False
         self._move_history=[]
         self._roi_copy=None
         self.move_guard=lambda:True
@@ -188,6 +192,9 @@ class SlideCanvas(QWidget):
 
     def set_reader(self,reader):
         self.cancel_roi_move()
+        self._roi_transform=None
+        self._space_pan=self._space_drag=False
+        self._drag=None
         self._move_history.clear()
         self._roi_copy=None
         self.timer.stop()
@@ -483,6 +490,8 @@ class SlideCanvas(QWidget):
         if mode not in ("pan","free","pixels","micrometres","measure-line","measure-polygon","move"):
             raise ValueError("unknown ROI mode")
         self.cancel_roi_move()
+        self._roi_transform=None
+        self._space_pan=self._space_drag=False
         self._roi_copy=None
         if mode!=self.roi_mode:self.measure_points=[]
         self.roi_mode=mode
@@ -520,6 +529,18 @@ class SlideCanvas(QWidget):
         self.update()
 
     def keyPressEvent(self,event):
+        if event.key()==Qt.Key.Key_Space and self.reader is not None:
+            if not event.isAutoRepeat():
+                self.cancel_roi_move()
+                self._roi_transform=None
+                self.roi_start=self.roi_end=None
+                self._space_pan=True
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+                self.update()
+            event.accept();return
+        if event.key()==Qt.Key.Key_Escape and self._roi_transform is not None:
+            self._roi_transform=None;self.roi_hover=None
+            self.unsetCursor();self.update();event.accept();return
         if event.key()==Qt.Key.Key_Escape and self._roi_copy is not None:
             self._roi_copy=None;self.roi_hover=None;self.unsetCursor()
             self.update();event.accept();return
@@ -549,6 +570,98 @@ class SlideCanvas(QWidget):
                 delta=self.inverse_vector(QPointF(dx*step,dy*step))
                 self.nudge_roi(delta.x(),delta.y());event.accept();return
         super().keyPressEvent(event)
+
+    def keyReleaseEvent(self,event):
+        if event.key()==Qt.Key.Key_Space and self._space_pan:
+            if not event.isAutoRepeat():
+                self._space_pan=self._space_drag=False
+                self._drag=None
+                self.unsetCursor();self.update()
+            event.accept();return
+        super().keyReleaseEvent(event)
+
+    def focusOutEvent(self,event):
+        self._space_pan=self._space_drag=False
+        self._drag=None
+        self._roi_transform=None
+        self.cancel_roi_move()
+        self.roi_start=self.roi_end=None
+        super().focusOutEvent(event)
+
+    def set_transform_enabled(self,enabled):
+        self.transform_enabled=bool(enabled)
+        self._roi_transform=None
+        self.update()
+
+    def transform_handles(self):
+        i=self.selected_roi
+        if (not self.transform_enabled or self._space_pan or self._roi_copy is not None
+                or self.roi_mode not in ("free","pixels","micrometres","move")
+                or not 0<=i<len(self.rois)):
+            return {}
+        r=self.rois[i]
+        if r.legacy_source or r.export_count:return {}
+        handles={}
+        for sx,sy in ((-1,-1),(0,-1),(1,-1),(-1,0),(1,0),(-1,1),(0,1),(1,1)):
+            d=self.rotate(QPointF(sx*r.width/2,sy*r.height/2),r.angle)
+            handles[(sx,sy)]=self.screen_at(QPointF(r.cx,r.cy)+d)
+        top=handles[(0,-1)]
+        center=self.screen_at(QPointF(r.cx,r.cy))
+        v=top-center
+        length=math.hypot(v.x(),v.y())
+        if length>0:handles["rotate"]=top+v*(24/length)
+        return handles
+
+    def transform_hit(self,pos):
+        handles=self.transform_handles()
+        for key,point in handles.items():
+            if math.hypot((pos-point).x(),(pos-point).y())<=7:return key
+        return None
+
+    def begin_transform(self,handle,pos):
+        i=self.selected_roi
+        if not 0<=i<len(self.rois):return
+        r=self.rois[i]
+        if self.external_read or not self.history_reviewed or self.history_preview or r.legacy_source or r.export_count:return
+        self._roi_transform=(i,r,handle,self.image_at(pos))
+        self.roi_hover=pos
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def transform_candidate(self,pos):
+        if self._roi_transform is None or self.reader is None:return None
+        i,r,handle,anchor=self._roi_transform
+        if not 0<=i<len(self.rois) or self.rois[i]!=r:return None
+        center=QPointF(r.cx,r.cy)
+        target=self.image_at(pos)
+        if handle=="rotate":
+            a=anchor-center;b=target-center
+            if math.hypot(b.x(),b.y())<1:return r,False
+            angle=r.angle+math.degrees(math.atan2(b.y(),b.x())-math.atan2(a.y(),a.x()))
+            geom=fixed_roi(r.cx,r.cy,r.width,r.height,angle,"pixels",self.reader.info)
+        else:
+            sx,sy=handle
+            delta=self.rotate(target-anchor,-r.angle)
+            width=r.width+sx*delta.x()
+            height=r.height+sy*delta.y()
+            if min(width,height)<1:return r,False
+            # Round dimensions first; keep the opposite edge/corner anchored.
+            width=max(1,math.floor(width+.5));height=max(1,math.floor(height+.5))
+            shift=self.rotate(QPointF(sx*(width-r.width)/2,sy*(height-r.height)/2),r.angle)
+            p=center+shift
+            geom=fixed_roi(p.x(),p.y(),width,height,r.angle,"pixels",self.reader.info)
+        candidate=replace(r,cx=geom.cx,cy=geom.cy,width=geom.width,height=geom.height,angle=geom.angle)
+        return candidate,self.can_move_roi(i,candidate)
+
+    def finish_transform(self,pos):
+        state=self._roi_transform
+        result=self.transform_candidate(pos)
+        self._roi_transform=None;self.roi_hover=None
+        self.unsetCursor();self.update()
+        if state is None or result is None:return
+        candidate,ok=result
+        if not ok:
+            self.error.emit("尺寸或角度调整不可用，保留原ROI。");return
+        self.commit_roi_move(state[0],candidate)
 
     def draw_measurements(self,p):
         if self.measure_visible:
@@ -836,7 +949,24 @@ class SlideCanvas(QWidget):
             p.setPen(QPen(QColor("#4d95ff"),1))
             p.drawPolygon(QPolygonF([self.screen_at(QPointF(x,y)) for x,y in roi.legacy_points]))
             p.drawText(self.screen_at(QPointF(roi.cx,roi.cy)),"待核对 · "+roi.legacy_name[:80])
-        if self._roi_copy is not None and self.roi_hover is not None:
+        handles=self.transform_handles()
+        if handles and self._roi_move is None:
+            p.setPen(QPen(QColor("#54ded3"),1))
+            if "rotate" in handles:p.drawLine(handles[(0,-1)],handles["rotate"])
+            p.setBrush(QColor("#e4f5f5"))
+            for key,point in handles.items():
+                if key=="rotate":p.drawEllipse(point,4,4)
+                else:p.drawRect(QRectF(point.x()-3,point.y()-3,6,6))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+        if self._roi_transform is not None and self.roi_hover is not None:
+            result=self.transform_candidate(self.roi_hover)
+            if result is not None:
+                roi,ok=result
+                points=[self.screen_at(QPointF(x,y)) for x,y in roi.corners()]
+                p.setPen(QPen(QColor("#54ded3" if ok else "#ff807c"),2,Qt.PenStyle.DashLine))
+                p.drawPolygon(QPolygonF(points))
+                p.drawText(points[0]+QPointF(3,-5),f"{roi.width} × {roi.height} px · {roi.angle:.1f}°" if ok else "不可放置")
+        elif self._roi_copy is not None and self.roi_hover is not None:
             result=self.copy_candidate(self.roi_hover)
             if result is not None:
                 roi,ok=result
@@ -901,6 +1031,7 @@ class SlideCanvas(QWidget):
         self.refresh()
 
     def wheelEvent(self,event):
+        self._roi_transform=None
         if self._roi_move is not None:self.cancel_roi_move()
         if self.roi_start is not None:
             self.roi_start=self.roi_end=None
@@ -923,6 +1054,16 @@ class SlideCanvas(QWidget):
             event.accept()
 
     def mousePressEvent(self,event):
+        if self.reader is not None and self._space_pan and event.button()==Qt.MouseButton.LeftButton:
+            self._drag=event.position();self._space_drag=True
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept();return
+        if self.reader is not None and event.button()==Qt.MouseButton.LeftButton:
+            handle=self.transform_hit(event.position())
+            if handle is not None:
+                self.setFocus(Qt.FocusReason.MouseFocusReason)
+                self.begin_transform(handle,event.position())
+                event.accept();return
         if self.reader is not None and self._roi_copy is not None and event.button()==Qt.MouseButton.LeftButton:
             self.place_roi_copy(event.position());event.accept();return
         if self.reader is not None and event.button()==Qt.MouseButton.LeftButton and (
@@ -969,6 +1110,14 @@ class SlideCanvas(QWidget):
         super().leaveEvent(event)
 
     def mouseMoveEvent(self,event):
+        if self._space_drag and self._drag is not None:
+            delta=event.position()-self._drag
+            self._drag=event.position()
+            self.center-=self.inverse_vector(delta/self.zoom)
+            self.refresh();return
+        if self._space_pan:return
+        if self._roi_transform is not None:
+            self.roi_hover=event.position();self.update();return
         if self._roi_copy is not None:
             self.roi_hover=event.position();self.update();return
         if self._roi_move is not None:
@@ -995,6 +1144,12 @@ class SlideCanvas(QWidget):
             self.update()
 
     def mouseReleaseEvent(self,event):
+        if event.button()==Qt.MouseButton.LeftButton and self._space_drag:
+            self._space_drag=False;self._drag=None
+            self.setCursor(Qt.CursorShape.OpenHandCursor if self._space_pan else Qt.CursorShape.ArrowCursor)
+            event.accept();return
+        if event.button()==Qt.MouseButton.LeftButton and self._roi_transform is not None:
+            self.finish_transform(event.position());event.accept();return
         if event.button()==Qt.MouseButton.LeftButton and self._roi_move is not None:
             self.finish_roi_move(event.position())
             event.accept();return
@@ -1627,10 +1782,14 @@ class ROIPanel(QWidget):
         copy=QPushButton("复制ROI")
         copy.setToolTip("Ctrl+D：复制当前尺寸、角度和组别，点击新位置创建")
         copy.clicked.connect(canvas.arm_roi_copy)
-        undo=QPushButton("撤销移动")
-        undo.setToolTip("Ctrl+Z：撤销最近一次尚未导出的ROI移动")
+        undo=QPushButton("撤销调整")
+        undo.setToolTip("Ctrl+Z：撤销最近一次尚未导出的ROI移动或尺寸/角度调整")
         undo.clicked.connect(canvas.undo_roi_move)
         extras.addWidget(copy);extras.addWidget(undo);layout.addLayout(extras)
+        self.transform_toggle=QCheckBox("解锁所选ROI尺寸 / 角度")
+        self.transform_toggle.setToolTip("默认固定尺寸；勾选后拖动8个控制点或旋转柄。")
+        self.transform_toggle.toggled.connect(canvas.set_transform_enabled)
+        layout.addWidget(self.transform_toggle)
         self.details_toggle=QCheckBox("显示选中ROI详细信息")
         layout.addWidget(self.details_toggle)
         self.detail=QLabel("")
