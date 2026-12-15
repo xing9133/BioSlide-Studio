@@ -1113,3 +1113,35 @@ def test_brightfield_sliders_sync_restore_and_preview(app):
     QTest.qWait(200)
     assert len(events)==before
     p.close()
+
+
+def test_direct_view_controls_and_roi_presets(app):
+    from PySide6.QtTest import QTest
+    w=MainWindow()
+    w.show()
+    app.processEvents()
+    try:
+        w.demo()
+        c=w.canvas
+        w.rotation_slider.setValue(375)
+        assert c.angle==pytest.approx(37.5)
+        w.angle_box.setValue(-63.2)
+        assert w.rotation_slider.value()==-632
+        w.zoom_slider.setValue(-100)
+        assert c.zoom*c.devicePixelRatioF()==pytest.approx(.1)
+        c.native_zoom()
+        assert w.zoom_slider.value()==0
+        w.quick_roi_mode("pixels")
+        p=w.roi_panel
+        p.apply_size_preset(p.size_preset.findData(256))
+        assert p.width_box.value()==256 and p.height_box.value()==256
+        p.roi_angle_slider.setValue(225)
+        assert c.roi_angle==pytest.approx(22.5)
+        p.mode.setCurrentIndex(p.mode.findData("micrometres"))
+        assert p.size_preset.findData(50)>0 and p.size_preset.findData(4096)<0
+        w.resize(1366,768)
+        QTest.qWait(100)
+        assert not w.grab().isNull()
+        drain(c)
+    finally:
+        w.close()
