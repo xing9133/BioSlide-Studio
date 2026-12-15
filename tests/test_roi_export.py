@@ -77,3 +77,38 @@ def test_alias_validation(tmp_path):
         for invalid in (["DAPI"],["DAPI","dapi"],["","FITC"],["中文","CD68"]):
             with pytest.raises(ValueError):
                 channel_aliases(r.info,invalid)
+
+
+def test_source_mutation_never_publishes(tmp_path):
+    from bioslide.roi_archive import source_signature
+    from bioslide.roi_export import export_batch
+    from bioslide.analysis_bridge import prepare_handoff
+    p=tmp_path/"source.tif";p.write_bytes(b"original")
+    class Mutating(SyntheticReader):
+        def _read_region(self,region,channels):
+            p.write_bytes(b"changed longer")
+            return super()._read_region(region,channels)
+    with Mutating(width=100,height=100) as r:
+        roi=fixed_roi(50,50,40,40,0,"pixels",r.info)
+        for mode in ("single","batch","handoff"):
+            p.write_bytes(b"original")
+            sig=source_signature(p,r);dst=tmp_path/mode
+            with pytest.raises(ValueError,match="身份已变化"):
+                if mode=="single":export_bundle(r,roi,dst,source=p,expected_source=sig)
+                elif mode=="batch":export_batch(r,[roi],dst,source=p,expected_source=sig)
+                else:prepare_handoff(r,[roi],dst,source=p,engine="quant-pro",mode="native-yx")
+            assert not dst.exists()
+        assert not list(tmp_path.glob(".bioslide-*"))
+
+def test_display_hash_detects_valid_modified_png(tmp_path):
+    from bioslide.image_layout_bridge import build_project
+    with SyntheticReader(width=200,height=200) as r:
+        roi=fixed_roi(100,100,80,80,0,"pixels",r.info)
+        dst=tmp_path/"export"
+        m=export_bundle(r,roi,dst,source="fixture.tif",native=False,styles=default_styles(r.info.channels,r.info.dtype))
+        assert all(len(f["sha256"])==64 for f in m["files"])
+        build_project([dst/"manifest.json"],tmp_path/"good",mode="if")
+        Image.new("RGB",(80,80),"white").save(dst/"display_C01.png")
+        with pytest.raises(ValueError,match="SHA256"):
+            build_project([dst/"manifest.json"],tmp_path/"bad",mode="if")
+        assert not (tmp_path/"bad").exists()

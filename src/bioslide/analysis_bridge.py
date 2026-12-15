@@ -13,7 +13,7 @@ from PIL import Image
 from .reader import Region
 from .roi import native_region
 from .roi_archive import source_signature
-from .roi_export import write_native,check_cancel,channel_aliases,TILE
+from .roi_export import write_native,check_cancel,channel_aliases,TILE,verify_source
 
 ENGINES={
     "quant-pro":{"name":"BioImage Quant Pro","repository":"xing9133/BioImage-Quant-Pro",
@@ -73,13 +73,14 @@ def write_rgb(reader,roi,path,cancel):
             out[y:y+h,x:x+w]=a[:3].transpose(1,2,0)
     Image.fromarray(out).save(path,format="PNG")
 
-def prepare_handoff(reader,rois,destination,*,source,engine,mode,aliases=None,cancel=None,progress=None):
+def prepare_handoff(reader,rois,destination,*,source,engine,mode,aliases=None,cancel=None,progress=None,expected_source=None):
     rois=tuple(rois)
     dst=Path(destination)
     if dst.exists():
         raise FileExistsError(str(dst))
     aliases=validate(reader,rois,engine,mode,aliases)
     sig=source_signature(source,reader)
+    verify_source(source,reader,expected_source)
     check_cancel(cancel)
     temp=Path(tempfile.mkdtemp(prefix=".bioslide-analysis-",dir=dst.parent))
     records=[]
@@ -128,6 +129,7 @@ def prepare_handoff(reader,rois,destination,*,source,engine,mode,aliases=None,ca
             "不自动启动分析、不上传、不将不同算法结果合并。\n")
         (temp/"IMPORT_GUIDE.txt").write_text(guide,encoding="utf-8")
         check_cancel(cancel)
+        verify_source(source,reader,sig)
         if dst.exists():
             raise FileExistsError(str(dst))
         temp.rename(dst)

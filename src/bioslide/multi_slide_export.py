@@ -66,7 +66,7 @@ def run_batch(jobs,destination,*,jar=None,native=False,scale=True,labels=True,ca
                 folder=f"slide_{i:03d}_{safe_name(Path(path).stem)}"
                 def report(n,count):
                     if progress is not None:progress(done+n,total)
-                manifest=export_batch(reader,rows,temp/folder,source=path,native=native,
+                manifest=export_batch(reader,rows,temp/folder,source=path,native=native,expected_source=sig,
                      display=True,fmt="png",scale=scale,labels=labels,styles=styles,
                      brightfield=bright,channels=channels,aliases=aliases,cancel=cancel,progress=report)
                 if source_signature(path,reader)!=sig:raise ValueError("导出期间源文件变化："+path)

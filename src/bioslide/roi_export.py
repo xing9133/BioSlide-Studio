@@ -2,6 +2,7 @@
 from dataclasses import asdict
 from pathlib import Path
 import json
+import hashlib
 import math
 import shutil
 import tempfile
@@ -11,6 +12,7 @@ from .reader import Region
 from .roi import native_region, fits, axis_um, direction
 from .fluorescence import default_styles, compose
 from .display_recipe import adjust_rgb
+from .roi_archive import source_signature
 
 TILE=256
 DISPLAY_MAX_PIXELS=16_000_000
@@ -18,6 +20,10 @@ DISPLAY_MAX_PIXELS=16_000_000
 def check_cancel(cancel):
     if cancel is not None and cancel.is_set():
         raise RuntimeError("导出已取消")
+
+def verify_source(source,reader,expected):
+    if expected is not None and source_signature(source,reader)!=expected:
+        raise ValueError("原始切片身份已变化，停止导出；请重新打开并核对归档")
 
 def output_plane(reader,roi,channel,x,y,w,h):
     """Exact axis-aligned read or explicit nearest-neighbour rotated sampling."""
@@ -108,13 +114,14 @@ def annotate(a,roi,info,label,scale):
 
 def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fmt="png",
                   scale=True,labels=True,bigtiff=False,styles=None,brightfield=None,
-                  channels=(0,),cancel=None,aliases=None):
+                  channels=(0,),cancel=None,aliases=None,expected_source=None):
     from PIL import Image
     dst=Path(destination)
     if dst.exists():
         raise FileExistsError(str(dst))
     if roi.legacy_source:
         raise ValueError('历史保护区不能作为新ROI导出')
+    verify_source(source,reader,expected_source)
     aliases=channel_aliases(reader.info,aliases)
     if not fits(roi,reader.info) or not (native or display) or fmt not in ("png","jpeg","tiff"):
         raise ValueError("invalid export request")
@@ -147,7 +154,9 @@ def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fm
             fn=f"display_{name}.{ext}"
             opts={"quality":95,"subsampling":0} if fmt=="jpeg" else {}
             im.save(temp/fn,format=fmt.upper(),**opts)
-            files.append({"file":fn,"kind":"display_rgb8","channels":list(indices),"scale_bar":bar,"requested_label":label if labels else ""})
+            with (temp/fn).open("rb") as stream:
+                digest=hashlib.file_digest(stream,"sha256").hexdigest()
+            files.append({"file":fn,"kind":"display_rgb8","channels":list(indices),"scale_bar":bar,"requested_label":label if labels else "","sha256":digest})
         if display:
             for i,s in enumerate(selected):
                 save_display(f"C{i+1:02d}",(i,),(replace(s,enabled=True),),aliases[i])
@@ -172,8 +181,10 @@ def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fm
                   "fluorescence_styles":[asdict(s) for s in styles] if styles is not None else None,
                   "brightfield_style":asdict(brightfield) if brightfield is not None else None,
                   "files":files}
+        if expected_source is not None:manifest["source_signature"]=expected_source
         (temp/"manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf-8")
         check_cancel(cancel)
+        verify_source(source,reader,expected_source)
         if dst.exists():
             raise FileExistsError(str(dst))
         temp.rename(dst)
@@ -209,6 +220,7 @@ def export_batch(reader,rois,destination,*,progress=None,cancel=None,**options):
     display=options.get("display",True)
     if not (native or display):
         raise ValueError("请至少选择一种导出类型")
+    verify_source(options.get("source",""),reader,options.get("expected_source"))
     channel_aliases(reader.info,options.get("aliases"))
     for roi in rois:
         if roi.legacy_source or not fits(roi,reader.info):
@@ -240,6 +252,7 @@ def export_batch(reader,rois,destination,*,progress=None,cancel=None,**options):
         if dst.exists():
             raise FileExistsError(str(dst))
         check_cancel(cancel)
+        verify_source(options.get("source",""),reader,options.get("expected_source"))
         temp.rename(dst)
         return summary
     finally:

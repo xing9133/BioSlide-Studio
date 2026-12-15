@@ -135,6 +135,9 @@ def build_project(paths,destination,*,mode,labels=None):
                     raise ValueError("PNG尺寸或格式与清单不符")
                 im.verify()
             digest=hashlib.sha256(raw).hexdigest()
+            recorded=i["record"].get("sha256")
+            if recorded is not None and recorded!=digest:
+                raise ValueError("展示图与原始导出SHA256不一致："+p.name)
             aid=f"matrix-bioslide-{ri:02d}-{ci:02d}-{roi['uid']}"
             name=f"R{ri:02d}_C{ci:02d}_{roi['uid'][:8]}.png"
             sources.append({"id":aid,"name":name,"mime":"image/png","data":"data:image/png;base64,"+base64.b64encode(raw).decode("ascii"),"sha256":digest,"recipe":None})
@@ -160,7 +163,7 @@ def build_project(paths,destination,*,mode,labels=None):
         meta={"format":"bioslide-image-layout-handoff","version":1,"image_layout_revision":REFERENCE,
               "project_sha256":hashlib.sha256(pp.read_bytes()).hexdigest(),
               "sources":provenance,"display_only":True,"scale_overlay_enabled":False,
-              "limitations":"Hashes describe PNG bytes at handoff; original export manifest did not pin their earlier bytes. Keep this separate source mapping when resaving matrix. No biological replicate inference."}
+              "limitations":"Hashes describe PNG bytes at handoff; new exports also verify recorded SHA256, while older exports may lack it. Keep this separate source mapping when resaving matrix. No biological replicate inference."}
         (temp/"bioslide-sources.json").write_text(json.dumps(meta,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf-8")
         (temp/"README.txt").write_text("在 image-layout 的实验矩阵工作台选择打开工程，载入 assay-matrix.json。\n核对行列、调色一致性及原有比例尺；图像完整显示，不自动裁剪。\n保留 bioslide-sources.json，通过素材ID追溯ROI。重新保存组图时此独立清单不会自动嵌入。\n仅展示图，不作为原始强度分析数据。\n",encoding="utf-8")
         if dst.exists():raise FileExistsError(str(dst))
