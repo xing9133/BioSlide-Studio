@@ -3460,6 +3460,15 @@ class MainWindow(QMainWindow):
         self.angle_box.setValue(self.canvas.angle)
         self.angle_box.blockSignals(False)
         if hasattr(self,"rotation_slider"):
+            # Use the useful slide-specific zoom range instead of spending most
+            # of the slider travel below a fit-to-window view.
+            level0=r.info.levels[0]
+            dpr=self.canvas.devicePixelRatioF()
+            fit=min(self.canvas.width()/level0.width,self.canvas.height()/level0.height)*dpr
+            lower=max(ZOOM_MIN,min(fit*.35,self.canvas.zoom*dpr))
+            old=self.zoom_slider.blockSignals(True)
+            self.zoom_slider.setMinimum(math.floor(100*math.log10(lower)))
+            self.zoom_slider.blockSignals(old)
             for slider,value in ((self.rotation_slider,round(self.canvas.angle*10)),
                                  (self.zoom_slider,round(100*math.log10(self.canvas.zoom*self.canvas.devicePixelRatioF())))):
                 old=slider.blockSignals(True)
