@@ -1,0 +1,53 @@
+name: Real vendor slide smoke
+on:
+  push:
+    paths:
+      - '.github/workflows/vendor-samples.yml'
+      - 'scripts/fetch_test_samples.py'
+      - 'tests/test_vendor_samples.py'
+      - 'tests/test_openslide_reader.py'
+      - 'src/bioslide/openslide_reader.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  vsi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BIOSLIDE_BF_JAR: ${{ github.workspace }}/bioformats_package.jar
+      BIOSLIDE_VSI: ${{ github.workspace }}/test-data/vsi/metadataTest_01.vsi
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: python -m pip install -e ".[test,bioformats]"
+      - name: Download Bio-Formats
+        shell: python
+        run: |
+          import os,urllib.request
+          urllib.request.urlretrieve("https://downloads.openmicroscopy.org/bio-formats/8.3.0/artifacts/bioformats_package.jar",os.environ["BIOSLIDE_BF_JAR"])
+      - run: python scripts/fetch_test_samples.py vsi
+      - run: python -m pytest -v -s tests/test_vendor_samples.py -k BIOSLIDE_VSI
+  svs:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      BIOSLIDE_SVS: ${{ github.workspace }}/test-data/svs/CMU-1-Small-Region.svs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -e ".[test,openslide]"
+      - run: python scripts/fetch_test_samples.py svs
+      - run: python -m pytest -v -s tests/test_openslide_reader.py
