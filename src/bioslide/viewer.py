@@ -128,6 +128,7 @@ class SlideCanvas(QWidget):
     overview_ready=Signal(object,str)
     histogram_ready=Signal(int,object,str)
     rois_changed=Signal()
+    roi_selected=Signal(int)
     measurements_changed=Signal()
     roi_notice=Signal(str)
 
@@ -137,6 +138,8 @@ class SlideCanvas(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.setMouseTracking(True)
         self.roi_hover=None
+        self._roi_move=None
+        self.move_guard=lambda:True
         self.reader=None
         self.external_read=False
         self.center=QPointF()
@@ -182,6 +185,7 @@ class SlideCanvas(QWidget):
         self.timer.timeout.connect(self.load_next)
 
     def set_reader(self,reader):
+        self.cancel_roi_move()
         self.timer.stop()
         self.pending.clear()
         self.regions=()
@@ -472,8 +476,9 @@ class SlideCanvas(QWidget):
             self._future=self._executor.submit(read_preview,reader,region,channels,self.fluorescence,self.brightfield)
 
     def configure_roi(self,mode,width=512,height=512,angle=0):
-        if mode not in ("pan","free","pixels","micrometres","measure-line","measure-polygon"):
+        if mode not in ("pan","free","pixels","micrometres","measure-line","measure-polygon","move"):
             raise ValueError("unknown ROI mode")
+        self.cancel_roi_move()
         if mode!=self.roi_mode:self.measure_points=[]
         self.roi_mode=mode
         self.roi_width,self.roi_height,self.roi_angle=width,height,angle
@@ -510,6 +515,8 @@ class SlideCanvas(QWidget):
         self.update()
 
     def keyPressEvent(self,event):
+        if event.key()==Qt.Key.Key_Escape and self._roi_move is not None:
+            self.cancel_roi_move();event.accept();return
         if event.key()==Qt.Key.Key_Escape and (self.roi_start is not None or self.roi_hover is not None):
             self.roi_start=self.roi_end=self.roi_hover=None
             self.update();event.accept();return
@@ -535,6 +542,71 @@ class SlideCanvas(QWidget):
             p.setPen(QPen(QColor("#ffdd66"),2,Qt.PenStyle.DashLine))
             p.drawPolyline(points)
             for q in points:p.drawEllipse(q,3,3)
+
+    def cancel_roi_move(self):
+        self._roi_move=None
+        self.unsetCursor()
+        self.update()
+
+    def roi_at(self,pos):
+        for i in reversed(range(len(self.rois))):
+            polygon=QPolygonF([self.screen_at(QPointF(x,y)) for x,y in self.rois[i].corners()])
+            if polygon.containsPoint(pos,Qt.FillRule.OddEvenFill):
+                return i
+        return -1
+
+    def move_candidate(self,pos):
+        if self._roi_move is None or self.reader is None:return None
+        index,original,anchor=self._roi_move
+        if not 0<=index<len(self.rois) or self.rois[index]!=original:return None
+        delta=self.image_at(pos)-anchor
+        # Snap an axis-aligned ROI to source pixel edges, without changing its
+        # width, height, angle, identity, annotations or export history.
+        geometry=fixed_roi(original.cx+delta.x(),original.cy+delta.y(),
+                           original.width,original.height,original.angle,"pixels",self.reader.info)
+        candidate=replace(original,cx=geometry.cx,cy=geometry.cy)
+        ok=(not self.external_read and self.history_reviewed and not self.history_preview
+            and not original.legacy_source and not original.export_count
+            and fits(candidate,self.reader.info)
+            and not overlaps(candidate,[r for i,r in enumerate(self.rois) if i!=index]))
+        return candidate,ok
+
+    def begin_roi_move(self,pos):
+        index=self.roi_at(pos)
+        if index<0:return
+        self.selected_roi=index
+        self.roi_selected.emit(index)
+        self.update()
+        roi=self.rois[index]
+        if roi.legacy_source or roi.export_count:
+            self.error.emit("历史保护或已导出的ROI已锁定；请另建新ROI。")
+            return
+        if self.external_read or not self.history_reviewed or self.history_preview:
+            self.error.emit("请先完成读取并核对历史标注。")
+            return
+        self._roi_move=(index,roi,self.image_at(pos))
+        self.roi_hover=pos
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def finish_roi_move(self,pos):
+        state=self._roi_move
+        result=self.move_candidate(pos)
+        self.cancel_roi_move()
+        self.roi_hover=None
+        if state is None or result is None:return
+        index,original,_=state
+        candidate,ok=result
+        if candidate==original:return
+        if not ok:
+            self.error.emit("移动未完成：目标越界、与其他ROI重叠或历史状态未确认，已保留原位置。")
+            return
+        if not self.move_guard():
+            self.error.emit("归档冲突，移动已取消。")
+            return
+        self.rois[index]=candidate
+        self.selected_roi=index
+        self.rois_changed.emit()
+        self.update()
 
     def add_roi(self,roi,*,allow_overlap=False):
         if self.reader is None or not fits(roi,self.reader.info):
@@ -672,7 +744,15 @@ class SlideCanvas(QWidget):
             p.setPen(QPen(QColor("#4d95ff"),1))
             p.drawPolygon(QPolygonF([self.screen_at(QPointF(x,y)) for x,y in roi.legacy_points]))
             p.drawText(self.screen_at(QPointF(roi.cx,roi.cy)),"待核对 · "+roi.legacy_name[:80])
-        if self.roi_start is not None and self.roi_end is not None:
+        if self._roi_move is not None and self.roi_hover is not None:
+            result=self.move_candidate(self.roi_hover)
+            if result is not None:
+                roi,ok=result
+                points=[self.screen_at(QPointF(x,y)) for x,y in roi.corners()]
+                p.setPen(QPen(QColor("#54ded3" if ok else "#ff807c"),2,Qt.PenStyle.DashLine))
+                p.drawPolygon(QPolygonF(points))
+                p.drawText(points[0]+QPointF(3,-5),"松开完成移动" if ok else "不可放置 · 保留原位置")
+        elif self.roi_start is not None and self.roi_end is not None:
             p.setPen(QPen(QColor("#ffd65a"),1,Qt.PenStyle.DashLine))
             p.drawRect(QRectF(self.roi_start,self.roi_end).normalized())
         elif self.roi_hover is not None and self.roi_mode in ("pixels","micrometres"):
@@ -721,6 +801,7 @@ class SlideCanvas(QWidget):
         self.refresh()
 
     def wheelEvent(self,event):
+        if self._roi_move is not None:self.cancel_roi_move()
         if self.roi_start is not None:
             self.roi_start=self.roi_end=None
         self.setFocus(Qt.FocusReason.MouseFocusReason)
@@ -742,6 +823,10 @@ class SlideCanvas(QWidget):
             event.accept()
 
     def mousePressEvent(self,event):
+        if self.reader is not None and self.roi_mode=="move" and event.button()==Qt.MouseButton.LeftButton:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            self.begin_roi_move(event.position())
+            event.accept();return
         if self.reader is not None and self.roi_mode.startswith("measure-"):
             if event.button()==Qt.MouseButton.LeftButton:
                 self.setFocus(Qt.FocusReason.MouseFocusReason)
@@ -780,6 +865,10 @@ class SlideCanvas(QWidget):
         super().leaveEvent(event)
 
     def mouseMoveEvent(self,event):
+        if self._roi_move is not None:
+            self.roi_hover=event.position()
+            self.update()
+            return
         if self.roi_start is not None:
             self.roi_end=event.position()
             self.update()
@@ -794,6 +883,9 @@ class SlideCanvas(QWidget):
             self.update()
 
     def mouseReleaseEvent(self,event):
+        if event.button()==Qt.MouseButton.LeftButton and self._roi_move is not None:
+            self.finish_roi_move(event.position())
+            event.accept();return
         if event.button()==Qt.MouseButton.LeftButton and self.roi_start is not None:
             start=self.roi_start
             self.roi_start=self.roi_end=None
@@ -1315,7 +1407,7 @@ class ROIPanel(QWidget):
         self.mode=QComboBox()
         for label,mode in (("浏览 / 平移","pan"),("自由矩形（拖动）","free"),
                            ("固定像素尺寸（点击中心）","pixels"),("固定物理尺寸（点击中心）","micrometres"),
-                           ("测量直线（点击两点）","measure-line"),("测量多边形（右键或Enter结束）","measure-polygon")):
+                           ("测量直线（点击两点）","measure-line"),("测量多边形（右键或Enter结束）","measure-polygon"),("移动已有ROI（拖动）","move")):
             self.mode.addItem(label,mode)
         layout.addWidget(self.mode)
         self.fixed_parameters=QWidget()
@@ -1401,6 +1493,7 @@ class ROIPanel(QWidget):
         layout.addWidget(self.roi_summary)
         self.items=QListWidget()
         self.items.currentRowChanged.connect(self.select_roi)
+        canvas.roi_selected.connect(self.items.setCurrentRow)
         self.items.itemActivated.connect(lambda item:canvas.focus_roi(self.items.row(item)))
         layout.addWidget(self.items)
         row=QHBoxLayout()
@@ -1411,6 +1504,10 @@ class ROIPanel(QWidget):
         edit=QPushButton("标注")
         edit.clicked.connect(self.edit_selected)
         row.addWidget(locate)
+        move=QPushButton("移动")
+        move.setToolTip("拖动未导出的ROI；不改变尺寸和角度")
+        move.clicked.connect(lambda:self.mode.setCurrentIndex(self.mode.findData("move")))
+        row.addWidget(move)
         row.addWidget(edit)
         row.addWidget(remove)
         layout.addLayout(row)
@@ -1461,7 +1558,7 @@ class ROIPanel(QWidget):
             for size in ((25,50,100,200,500,1000) if unit=="μm" else (128,256,512,1024,2048,4096)):
                 self.size_preset.addItem(f"{size} × {size} {unit}",size)
         for box in (self.width_box,self.height_box):box.setSuffix(" "+unit)
-        self.note.setText({"pan":"拖动平移、滚轮缩放；选择裁剪模式后再框选。","free":"拖动矩形；位置和角度对应原图。","pixels":"点击中心，以像素固定宽高。","micrometres":"点击中心，需可信物理校准。","measure-line":"点击两点，Esc取消。","measure-polygon":"逐点点击，右键或Enter完成，Esc取消。"}[mode])
+        self.note.setText({"pan":"拖动平移、滚轮缩放；选择裁剪模式后再框选。","free":"拖动矩形；位置和角度对应原图。","pixels":"点击中心，以像素固定宽高。","micrometres":"点击中心，需可信物理校准。","measure-line":"点击两点，Esc取消。","measure-polygon":"逐点点击，右键或Enter完成，Esc取消。","move":"按住未导出ROI内部拖动；松开保存，Esc取消。"}[mode])
         for box in (self.width_box,self.height_box,self.angle_box):
             box.setEnabled(fixed)
         self.canvas.configure_roi(mode,self.width_box.value(),self.height_box.value(),self.angle_box.value())
@@ -1589,6 +1686,7 @@ class MainWindow(QMainWindow):
         self.project_relinked=set()
         self._restoring_rois=False
         self._roi_archive_valid=True
+        self.canvas.move_guard=self.roi_move_preflight
         self._roi_saved_raw=None
         self._measurement_source=None
         self.batch_pending={}
@@ -1818,12 +1916,13 @@ class MainWindow(QMainWindow):
         for title,callback in (("浏览",lambda:self.quick_roi_mode("pan")),
                                ("框选ROI",lambda:self.quick_roi_mode("free")),
                                ("固定尺寸ROI",lambda:self.quick_roi_mode("pixels")),
+                               ("移动ROI",lambda:self.quick_roi_mode("move")),
                                ("导出ROI",self.export_roi),
                                ("调色",self.show_color_panel)):
             action=quick.addAction(title);action.triggered.connect(callback)
             if title in quick_icons:action.setIcon(self.style().standardIcon(quick_icons[title]))
             if title=="导出ROI":quick.widgetForAction(action).setProperty("role","primary")
-            mode={"浏览":"pan","框选ROI":"free","固定尺寸ROI":"pixels"}.get(title)
+            mode={"浏览":"pan","框选ROI":"free","固定尺寸ROI":"pixels","移动ROI":"move"}.get(title)
             if mode:
                 action.setCheckable(True)
                 self.quick_modes[mode]=action
@@ -2033,6 +2132,13 @@ class MainWindow(QMainWindow):
         self.slide_filter.clear()
         self.initialize_rail_sizes()
         self.sync_right_toggle()
+
+    def roi_move_preflight(self):
+        if not self._roi_archive_valid:return False
+        if self.active_path is None:return True
+        # Check the existing archive before changing geometry.
+        self.save_roi_annotations()
+        return self._roi_archive_valid
 
     def sync_quick_mode(self,*args):
         mode=self.roi_panel.mode.currentData()
