@@ -1396,6 +1396,7 @@ class FluorescencePanel(QWidget):
     """Explicit fluorescence display mode; original arrays never modified."""
     changed=Signal(object)
     sample_requested=Signal(int)
+    aliases_requested=Signal()
 
     def __init__(self,parent=None):
         super().__init__(parent)
@@ -1426,6 +1427,9 @@ class FluorescencePanel(QWidget):
         self.hide_all.clicked.connect(lambda:self.set_all_visible(False))
         visibility.addWidget(self.show_all);visibility.addWidget(self.hide_all)
         self.layout.addLayout(visibility)
+        alias=QPushButton("通道显示 / 导出名称…")
+        alias.clicked.connect(self.aliases_requested.emit)
+        self.layout.addWidget(alias)
         self.window_channel=QComboBox()
         self.window_channel.currentIndexChanged.connect(self.load_window)
         self.layout.addWidget(QLabel("通道显示窗口（原始强度单位）"))
@@ -1464,6 +1468,9 @@ class FluorescencePanel(QWidget):
         self.sample_note=QLabel("固定网格采样；非全图统计。")
         self.sample_note.setWordWrap(True)
         self.layout.addWidget(self.sample_note)
+        self.clip_note=QLabel("显示截断提示：采样后可查看")
+        self.clip_note.setWordWrap(True)
+        self.layout.addWidget(self.clip_note)
         self.auto_pending=False
         buttons=QHBoxLayout()
         sample=QPushButton("采样直方图")
@@ -1547,6 +1554,23 @@ class FluorescencePanel(QWidget):
                     widget.setText(f"{value:.12g}")
                 self.sync_window_sliders()
 
+    def set_aliases(self,aliases):
+        if len(aliases)!=len(self.names):raise ValueError("通道名称数量不一致")
+        for i,(check,_) in enumerate(self.rows):
+            check.setText(aliases[i]);check.setToolTip(f"原始通道 C{i+1:02d} · {self.names[i]}")
+        for i,alias in enumerate(aliases):self.window_channel.setItemText(i,alias)
+
+    def update_clip_note(self):
+        data=self.histogram.data
+        if not data or not self.histogram.window:
+            self.clip_note.setText("显示截断提示：采样后可查看");return
+        high=self.histogram.window[1]
+        edges=data['edges'];counts=data['counts'];total=max(1,sum(counts))
+        # Histogram-bin bounds, not exact sensor saturation or full-slide statistics.
+        certain=sum(n for i,n in enumerate(counts) if edges[i]>=high)
+        possible=sum(n for i,n in enumerate(counts) if edges[i+1]>=high)
+        self.clip_note.setText(f"采样像素达到显示上限：{certain/total:.1%}–{possible/total:.1%}（分箱估计；非采集饱和率）")
+
     def histogram_changed(self,name,value):
         if self.lock.isChecked() or self.compare.isChecked():return
         index=self.window_channel.currentIndex()
@@ -1561,6 +1585,7 @@ class FluorescencePanel(QWidget):
         else:hi=max(value,lo+step)
         self.low.setText(f"{lo:.12g}");self.high.setText(f"{hi:.12g}")
         self.histogram.set_window(lo,hi)
+        self.update_clip_note()
         a,b=self._window_bounds
         if lo<a or hi>b:self._window_bounds=(min(a,lo),max(b,hi))
         a,b=self._window_bounds
@@ -1581,6 +1606,7 @@ class FluorescencePanel(QWidget):
         index=self.window_channel.currentIndex()
         self.auto_pending=False
         self.histogram.data=None
+        self.update_clip_note()
         self.histogram._drag_handle=None
         self.histogram._drag_extent=None
         self.histogram.update()
@@ -1600,6 +1626,7 @@ class FluorescencePanel(QWidget):
             d=default_styles(self.names,self.dtype)[index]
             self._window_bounds=(min(d.low,s.low),max(d.high,s.high))
         self.histogram.set_window(s.low,s.high)
+        self.update_clip_note()
         lo,hi=self._window_bounds
         values={"low":round(10000*((s.low-lo)/(hi-lo))),
                 "high":round(10000*((s.high-lo)/(hi-lo))),
@@ -1692,6 +1719,7 @@ class FluorescencePanel(QWidget):
             return
         self.histogram.data=data
         self.histogram.update()
+        self.update_clip_note()
         self.sample_note.setText(f"Level {data['level']} · {data['n']:,} 有限像素 · P1–P99：{data['low']:.6g}–{data['high']:.6g}")
         if auto and not self.lock.isChecked() and not self.compare.isChecked() and data["high"]>data["low"]:
             self.set_window(index,data["low"],data["high"],self.styles[index].gamma)
@@ -2228,6 +2256,7 @@ class MainWindow(QMainWindow):
         self.file_paths=set()
         self.display_states={}
         self.export_aliases={}
+        self.recent_color_recipes={}
         self.project_snapshots={}
         self.reviewed_export_paths=set()
         self.project_pending={}
@@ -2369,6 +2398,7 @@ class MainWindow(QMainWindow):
         self.fluorescence_panel=FluorescencePanel()
         self.fluorescence_panel.changed.connect(self.apply_fluorescence)
         self.fluorescence_panel.lock.toggled.connect(self.remember_display_lock)
+        self.fluorescence_panel.aliases_requested.connect(self.edit_channel_aliases)
         self.fluorescence_panel.sample_requested.connect(self.canvas.request_histogram)
         self.canvas.histogram_ready.connect(self.fluorescence_panel.receive_sample)
         scroll=QScrollArea()
@@ -2582,7 +2612,7 @@ class MainWindow(QMainWindow):
         action=figure_menu.addAction("全景 + ROI定位框 + 局部图…")
         action.triggered.connect(self.export_overview_figure)
         color_menu=self.menuBar().addMenu("调色方案")
-        for title,callback in (("保存当前方案",self.export_recipe),("导入并应用方案",self.import_recipe),
+        for title,callback in (("保存当前方案",self.export_recipe),("导入并应用方案",self.import_recipe),("最近调色方案…",self.choose_recent_recipe),
                                ("同步至列表内切片",self.sync_batch),("同步并锁定荧光参数",self.sync_and_lock_batch),("清除待同步任务",self.clear_batch)):
             action=color_menu.addAction(title)
             action.triggered.connect(callback)
@@ -3963,6 +3993,26 @@ class MainWindow(QMainWindow):
             self.navigator.rebuild()
 
 
+    def edit_channel_aliases(self):
+        c=self.canvas
+        if c.reader is None or not self.fluorescence_panel.isEnabled():return
+        key=result_registry.index_key(self._measurement_source).replace("analysis_receipts/","roi_annotations/",1) if self.active_path and self._measurement_source is not None else None
+        current=self.export_aliases.get(key,channel_aliases(c.reader.info))
+        dialog=QDialog(self);dialog.setWindowTitle("通道显示与导出名称")
+        form=QFormLayout(dialog);hint=QLabel("名称仅用于当前会话显示和导出命名；保留原始通道、顺序、位深及匹配规则。")
+        hint.setWordWrap(True);form.addRow(hint)
+        fields=[]
+        for i,name in enumerate(c.reader.info.channels):
+            field=QLineEdit(current[i]);field.setMaxLength(40);fields.append(field)
+            form.addRow(f"C{i+1:02d} · {name}",field)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);form.addRow(buttons)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return
+        try:aliases=channel_aliases(c.reader.info,tuple(f.text().strip() for f in fields))
+        except ValueError as exc:QMessageBox.warning(self,"名称无效",str(exc));return
+        self.export_aliases[key]=aliases
+        self.fluorescence_panel.set_aliases(aliases)
+
     def current_recipe(self):
         r=self.canvas.reader
         if r is None:
@@ -4000,6 +4050,7 @@ class MainWindow(QMainWindow):
         if path:
             try:
                 Path(path).write_text(json.dumps(record,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf-8")
+                self.remember_recent_recipe(path,record)
             except (OSError,ValueError) as exc:
                 QMessageBox.warning(self,"保存失败",str(exc))
 
@@ -4012,9 +4063,26 @@ class MainWindow(QMainWindow):
                     raw=f.read(256*1024+1)
                 if len(raw)>256*1024:
                     raise ValueError("调色方案超过大小限制")
-                self.apply_recipe(json.loads(raw))
+                record=json.loads(raw)
+                self.apply_recipe(record)
+                self.remember_recent_recipe(path,record)
             except (OSError,ValueError,TypeError,KeyError) as exc:
                 QMessageBox.warning(self,"方案不兼容",str(exc))
+
+    def remember_recent_recipe(self,path,record):
+        key=str(Path(path).resolve())
+        self.recent_color_recipes.pop(key,None)
+        self.recent_color_recipes[key]=record
+        while len(self.recent_color_recipes)>8:self.recent_color_recipes.pop(next(iter(self.recent_color_recipes)))
+
+    def choose_recent_recipe(self):
+        if not self.recent_color_recipes:
+            self.statusBar().showMessage("本次会话尚未保存或导入调色方案",5000);return
+        paths=list(reversed(self.recent_color_recipes))
+        selected,ok=QInputDialog.getItem(self,"最近调色方案","选择本次会话已核对的方案",paths,0,False)
+        if ok:
+            try:self.apply_recipe(self.recent_color_recipes[selected])
+            except (ValueError,TypeError,KeyError) as exc:QMessageBox.warning(self,"方案不兼容",str(exc))
 
     def remember_display_lock(self,locked):
         if self.active_path is None:return
@@ -4319,6 +4387,9 @@ class MainWindow(QMainWindow):
         names=tuple(n.lower() for n in reader.info.channels)
         allowed=names[:3]!=("red","green","blue") and not getattr(reader,"pixel_semantics","").startswith("decoded-rgba")
         self.fluorescence_panel.configure(reader.info.channels,reader.info.dtype,allowed)
+        if allowed and path_key and self._measurement_source is not None:
+            key=result_registry.index_key(self._measurement_source).replace("analysis_receipts/","roi_annotations/",1)
+            if key in self.export_aliases:self.fluorescence_panel.set_aliases(self.export_aliases[key])
         self.brightfield_panel.restore(BrightfieldStyle(),False,emit=False)
         self.brightfield_panel.setEnabled(names[:3]==("red","green","blue") and self.canvas.channels==(0,1,2))
         lock_on_open=path_key in self.batch_lock_pending or path_key in self.locked_display_paths
