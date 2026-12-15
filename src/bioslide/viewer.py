@@ -125,6 +125,7 @@ class SlideCanvas(QWidget):
         if self.reader is not None:
             self.reader.close()
         self.reader=reader
+        self.result_overlay=None
         self.history_preview=[]
         self.rois=[]
         self.selected_roi=-1
@@ -481,6 +482,11 @@ class SlideCanvas(QWidget):
                 dst=QRectF(r.x*lv.downsample_x,r.y*lv.downsample_y,
                            r.width*lv.downsample_x,r.height*lv.downsample_y)
                 p.drawImage(dst,image)
+            overlay=getattr(self,"result_overlay",None)
+            if overlay is not None:
+                roi,image=overlay
+                if any(r.uid==roi["uid"] and r.cx==roi["cx"] and r.cy==roi["cy"] and r.width==roi["width"] and r.height==roi["height"] and r.angle==0 for r in self.rois):
+                    p.drawImage(QRectF(roi["cx"]-roi["width"]/2,roi["cy"]-roi["height"]/2,roi["width"],roi["height"]),image)
             p.restore()
             self.draw_rois(p)
             self.draw_scale(p)
@@ -1322,6 +1328,13 @@ class MainWindow(QMainWindow):
         action.triggered.connect(self.configure_analysis_engines)
         action=analysis_menu.addAction("打开已有交接包至对应工作站…")
         action.triggered.connect(self.open_analysis_package)
+        action=analysis_menu.addAction("读取定量结果及Mask…")
+        action.triggered.connect(self.import_analysis_results)
+        action=analysis_menu.addAction("查看 / 对照已载入结果…")
+        action.triggered.connect(self.show_analysis_results)
+        action=analysis_menu.addAction("关闭Mask叠加")
+        action.triggered.connect(self.clear_result_overlay)
+        self.analysis_results={}
         action=analysis_menu.addAction("核验定量交接包…")
         action.triggered.connect(self.check_analysis_handoff)
         color_menu=self.menuBar().addMenu("调色方案")
@@ -1831,6 +1844,84 @@ class MainWindow(QMainWindow):
             self.ssi_task(lambda:launch_receiver(engine,python,folder,app),"正在核验交接包并启动本机工作站…")
             self.statusBar().showMessage("已发起启动请求；请在目标工作站完成映射。",6000)
         except Exception as exc:QMessageBox.warning(self,"启动失败（交接包已保留）",str(exc))
+
+    def clear_result_overlay(self):
+        self.canvas.result_overlay=None
+        self.canvas.update()
+
+    def import_analysis_results(self):
+        from .analysis_results import import_results
+        c=self.canvas
+        if c.reader is None or self.active_path is None or not self._roi_archive_valid:
+            QMessageBox.warning(self,"不能回传","请打开原始切片并核对归档")
+            return
+        handoff=QFileDialog.getExistingDirectory(self,"选择原始BioSlide交接包")
+        if not handoff:return
+        result=QFileDialog.getExistingDirectory(self,"选择目标工作站的正式结果目录")
+        if not result:return
+        try:
+            # No reader decoding: only metadata, output files and source identity.
+            rows=self.ssi_task(lambda:import_results(handoff,result,self.active_path,c.reader,tuple(c.rois)),
+                               "正在核验原始交接和分析结果…")
+            from .roi_archive import archive_key
+            key=archive_key(self.active_path,c.reader)
+            existing=self.analysis_results.setdefault(key,{})
+            for row in rows:existing[(row.engine,row.run,row.field_id)]=row
+            self.statusBar().showMessage(f"载入 {len(rows)} 个结果视野（未自动采纳）",6000)
+            self.show_analysis_results()
+        except Exception as exc:QMessageBox.warning(self,"结果回传失败",str(exc))
+
+    def show_analysis_results(self):
+        from .analysis_results import load_mask
+        from .roi_archive import archive_key
+        from PySide6.QtWidgets import QPlainTextEdit
+        c=self.canvas
+        if c.reader is None or self.active_path is None:return
+        rows=list(self.analysis_results.get(archive_key(self.active_path,c.reader),{}).values())
+        if not rows:
+            self.statusBar().showMessage("本会话暂无该切片的回传结果",5000);return
+        dialog=QDialog(self)
+        dialog.setWindowTitle("定量结果 · 独立引擎 / 独立运行")
+        dialog.resize(820,620)
+        layout=QVBoxLayout(dialog)
+        hint=QLabel("结果为目标软件报告的视野级估计，不代表独立验证。不同算法定义可能不同；不自动汇总、选优或替换。Mask仅显示非零区域。")
+        hint.setWordWrap(True);layout.addWidget(hint)
+        pick=QComboBox();uids=sorted({row.field_id for row in rows})
+        for uid in uids:
+            r=next(row for row in rows if row.field_id==uid)
+            pick.addItem(f"{r.group} · {r.label or uid[:12]}",uid)
+        layout.addWidget(pick)
+        details=QPlainTextEdit();details.setReadOnly(True);layout.addWidget(details,1)
+        run=QComboBox();mask=QComboBox();layout.addWidget(run);layout.addWidget(mask)
+        selected=[]
+        def refresh_runs(*args):
+            selected[:]=[r for r in rows if r.field_id==pick.currentData()]
+            details.setPlainText("\n\n".join(f"{r.engine} | {r.algorithm} | {r.review}\n{r.run}\n"+json.dumps(r.metrics,ensure_ascii=False,indent=2) for r in selected))
+            run.blockSignals(True);run.clear()
+            for r in selected:run.addItem(f"{r.engine} · {Path(r.run).name}")
+            run.blockSignals(False);refresh_masks()
+        def refresh_masks(*args):
+            mask.clear()
+            i=run.currentIndex()
+            if 0<=i<len(selected):mask.addItems(list(selected[i].masks))
+        pick.currentIndexChanged.connect(refresh_runs);run.currentIndexChanged.connect(refresh_masks)
+        def overlay():
+            try:
+                i=run.currentIndex()
+                if not 0<=i<len(selected) or not mask.currentText():raise ValueError("请选择Mask")
+                r=selected[i]
+                uid=r.field_id
+                index=next((j for j,roi in enumerate(c.rois) if roi.uid==uid),-1)
+                if index<0:raise ValueError("ROI已不存在")
+                a=load_mask(r,mask.currentText())
+                h,w=a.shape[:2]
+                image=QImage(a.data,w,h,a.strides[0],QImage.Format.Format_RGBA8888).copy()
+                c.result_overlay=(r.roi,image)
+                c.focus_roi(index);c.update();dialog.accept()
+            except Exception as exc:QMessageBox.warning(dialog,"不能显示Mask",str(exc))
+        button=QPushButton("定位并叠加所选Mask");button.clicked.connect(overlay);layout.addWidget(button)
+        close=QPushButton("关闭");close.clicked.connect(dialog.reject);layout.addWidget(close)
+        refresh_runs();dialog.exec()
 
     def check_analysis_handoff(self):
         folder=QFileDialog.getExistingDirectory(self,"选择已有定量交接包")

@@ -1,11 +1,12 @@
 """Explicit local launcher for independently installed analysis tools."""
 from pathlib import Path
 import subprocess
+import os
 from .analysis_bridge import ENGINES,verify_handoff
 
 def launch_spec(engine,python,folder,adaptive_app=None):
     if engine not in ENGINES:raise ValueError("未知工作站")
-    python=Path(python).expanduser().resolve()
+    python=Path(os.path.abspath(Path(python).expanduser())) # preserve virtualenv symlink
     if not python.is_file() or not python.name.lower().startswith("python") or python.suffix.lower() in (".bat",".cmd",".ps1",".sh"):
         raise ValueError("请选择可信本机Python解释器，不是脚本或启动批处理")
     root=Path(folder).resolve()
