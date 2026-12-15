@@ -572,3 +572,27 @@ def test_legacy_history_preview_and_gate(app,tmp_path):
         assert other.canvas.rois[0].legacy_name=="旧区"
     finally:
         other.close()
+
+
+def test_annotation_exchange_menu(app,tmp_path):
+    from bioslide.annotation_exchange import export_geojson,read_geojson,export_portable,read_portable
+    from bioslide.roi import fixed_roi
+    path=tmp_path/"slide.tif"
+    tifffile.imwrite(path,np.zeros((100,100),dtype=np.uint16),tile=(16,16))
+    w=MainWindow()
+    try:
+        w.open_path(path)
+        c=w.canvas
+        c.add_roi(fixed_roi(50,50,20,20,15,"pixels",c.reader.info))
+        c.edit_roi(0,"Control","肺泡","SFTPC")
+        export_geojson(tmp_path/"slide.geojson",c.reader,c.rois)
+        rr,issues=read_geojson(tmp_path/"slide.geojson",c.reader.info)
+        assert not issues and rr[0].group=="Control"
+        w.roi_panel.show_preview(rr)
+        assert len(c.history_preview)==1
+        w.cancel_history_preview()
+        export_portable(tmp_path/"backup.json",str(path),c.reader,c.rois)
+        rows,_=read_portable(tmp_path/"backup.json",str(path),c.reader)
+        assert rows==c.rois
+    finally:
+        w.close()

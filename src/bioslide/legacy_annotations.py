@@ -14,7 +14,7 @@ MAX_ROWS=500
 def candidates(path):
     p=Path(path)
     # Search exact related filenames only; no recursive crawl or metadata write.
-    names={p.stem.casefold()+s for s in (".xml","_annotations.xml",".annotations.xml","_annotation.xml",".annotation.xml",".json",".geojson",".dat",".csv",".ini")}
+    names={p.stem.casefold()+s for s in (".xml","_annotations.xml",".annotations.xml","_annotation.xml",".annotation.xml",".json",".geojson",".dat",".csv",".ini",".bioslide-rois.json")}
     names.update(p.name.casefold()+s for s in (".xml",".json",".geojson",".dat",".csv"))
     result=[]
     for folder in (p.parent,p.parent/p.stem):

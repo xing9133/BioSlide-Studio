@@ -15,6 +15,7 @@ from .cache import TileCache
 from .roi import ROI, fixed_roi, dragged_roi, fits, physical_size, overlaps
 from .roi_archive import archive_key, encode_archive, decode_archive, group_color
 from .legacy_annotations import candidates, read_caseviewer, merge_reviewed
+from .annotation_exchange import export_geojson, read_geojson, export_portable, read_portable, merge_portable
 from dataclasses import replace
 import json
 from .roi_export import export_bundle
@@ -1020,7 +1021,7 @@ class ROIPanel(QWidget):
         self.history_note.setWordWrap(True)
         self.history_note.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.history_note)
-        history=QPushButton("导入历史标注（XML）…")
+        history=QPushButton("导入历史标注（XML / GeoJSON）…")
         history.clicked.connect(self.history_import.emit)
         layout.addWidget(history)
         self.history_pick=QComboBox()
@@ -1275,11 +1276,65 @@ class MainWindow(QMainWindow):
         prefs=menu.addAction("快捷键与鼠标")
         prefs.triggered.connect(self.edit_preferences)
         self.load_preferences()
+        history_menu=self.menuBar().addMenu("标注交换")
+        for title,callback in (("导入历史XML / GeoJSON",self.import_history),
+                               ("导出GeoJSON（第三方交换）",self.save_geojson),
+                               ("导出完整标注备份",self.save_portable),
+                               ("恢复完整标注备份",self.load_portable)):
+            action=history_menu.addAction(title)
+            action.triggered.connect(callback)
         color_menu=self.menuBar().addMenu("调色方案")
         for title,callback in (("保存当前方案",self.export_recipe),("导入并应用方案",self.import_recipe),
                                ("同步至列表内切片",self.sync_batch),("清除待同步任务",self.clear_batch)):
             action=color_menu.addAction(title)
             action.triggered.connect(callback)
+
+    def save_geojson(self):
+        c=self.canvas
+        if c.reader is None or not c.rois or not self._roi_archive_valid:
+            return
+        path,_=QFileDialog.getSaveFileName(self,"导出原图像素坐标GeoJSON",
+            str(Path(self.source).stem)+".geojson","GeoJSON (*.geojson)")
+        if path:
+            try:
+                export_geojson(path,c.reader,c.rois)
+                QMessageBox.information(self,"交换文件已保存",
+                    "GeoJSON已导出。可供支持此格式的第三方工具使用。CaseViewer / SaiViewer尚未验证直接导入；未修改原始切片。")
+            except (OSError,ValueError,TypeError) as exc:
+                QMessageBox.warning(self,"导出失败",str(exc))
+
+    def save_portable(self):
+        c=self.canvas
+        if c.reader is None or self.active_path is None or not self._roi_archive_valid:
+            return
+        path,_=QFileDialog.getSaveFileName(self,"完整标注备份",
+            str(Path(self.source).stem)+".bioslide-rois.json","BioSlide ROI (*.bioslide-rois.json)")
+        if path:
+            try:
+                export_portable(path,self.active_path,c.reader,c.rois)
+                self.statusBar().showMessage("完整标注备份已保存",5000)
+            except (OSError,ValueError,TypeError) as exc:
+                QMessageBox.warning(self,"导出失败",str(exc))
+
+    def load_portable(self):
+        c=self.canvas
+        if c.reader is None or self.active_path is None or not self._roi_archive_valid:
+            return
+        path,_=QFileDialog.getOpenFileName(self,"恢复完整标注备份",
+            str(Path(self.source).parent),"BioSlide ROI (*.bioslide-rois.json)")
+        if not path:
+            return
+        try:
+            rois,source_name=read_portable(path,self.active_path,c.reader)
+            merged=merge_portable(c.rois,rois,c.reader.info)
+            if QMessageBox.question(self,"确认同一原始切片",
+                f"备份来源：{source_name}；{len(rois)}个标注。尺寸、位深、场景等元数据匹配，但不证明图像内容相同。请确认是同一张扫描片，并核对位置。合并不覆盖现有编辑。")==QMessageBox.StandardButton.Yes:
+                c.rois=merged
+                c.history_reviewed=False
+                c.rois_changed.emit()
+                self.roi_panel.history_note.setText("备份已恢复；请逐项检查坐标并确认历史状态。")
+        except (OSError,ValueError,TypeError,KeyError) as exc:
+            QMessageBox.warning(self,"恢复失败",str(exc))
 
     def scan_history(self,path):
         c=self.canvas
@@ -1293,15 +1348,15 @@ class MainWindow(QMainWindow):
             found=candidates(path)
             message=("发现可能的配套标注："+", ".join(p.name for p in found[:8]) if found else
                      "未发现已知命名的配套文件，不代表从未标注。")
-            self.roi_panel.history_note.setText(message+"\n请导入历史XML或明确确认历史状态后再新增ROI。")
+            self.roi_panel.history_note.setText(message+"\n请导入历史标注或明确确认历史状态后再新增ROI。")
         except OSError as exc:
             self.roi_panel.history_note.setText("配套文件搜索失败："+str(exc))
 
     def import_history(self):
         if self.canvas.reader is None or not self._roi_archive_valid:
             return
-        path,_=QFileDialog.getOpenFileName(self,"选择3DHISTECH导出的标注XML",
-                  str(Path(self.source).parent),"Annotation XML (*.xml)")
+        path,_=QFileDialog.getOpenFileName(self,"选择历史标注文件",
+                  str(Path(self.source).parent),"标注文件 (*.xml *.geojson *.json)")
         if not path:
             return
         dialog=QDialog(self)
@@ -1325,7 +1380,8 @@ class MainWindow(QMainWindow):
         self.canvas.history_reviewed=False
         try:
             sx,sy,dx,dy=map(lambda b:float(b.text()),fields)
-            rois,issues=read_caseviewer(path,self.canvas.reader.info,sx=sx,sy=sy,dx=dx,dy=dy)
+            reader_fn=read_caseviewer if Path(path).suffix.lower()=='.xml' else read_geojson
+            rois,issues=reader_fn(path,self.canvas.reader.info,sx=sx,sy=sy,dx=dx,dy=dy)
             self.history_issues=issues
             self.roi_panel.show_preview(rois)
             self.roi_panel.history_note.setText(f"待核对 {len(rois)} 项；未恢复 {len(issues)} 项。黄色虚线是保护外接框，蓝线为导入顶点。\n"+"\n".join(issues[:8]))
