@@ -332,6 +332,8 @@ class SlideCanvas(QWidget):
         self.changed.emit()
 
     def load_next(self):
+        if getattr(self,'external_read',False):
+            return
         if self.reader is None:
             self.timer.stop()
             return
@@ -1255,6 +1257,7 @@ class MainWindow(QMainWindow):
         self.roi_panel.history_cancel.connect(self.cancel_history_preview)
         self.roi_panel.history_ack.connect(self.ack_history)
         self.history_issues=[]
+        self.relocation_pending=False
         self.canvas.rois_changed.connect(self.save_roi_annotations)
         self.canvas.roi_notice.connect(lambda msg:self.roi_panel.archive_note.setText(msg))
         rdock=QDockWidget("ROI 裁剪",self)
@@ -1283,7 +1286,8 @@ class MainWindow(QMainWindow):
                                ("恢复完整标注备份",self.load_portable),
                                ("SSI 本机连接测试",self.ssi_probe),
                                ("SSI 只读历史标注导入",self.ssi_import),
-                               ("SSI 迁移至新MRXS副本",self.ssi_export_copy)):
+                               ("SSI 迁移至新MRXS副本",self.ssi_export_copy),
+                               ("历史裁剪图片反向定位",self.relocate_crop)):
             action=history_menu.addAction(title)
             action.triggered.connect(callback)
         color_menu=self.menuBar().addMenu("调色方案")
@@ -1306,11 +1310,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self,"无效连接",str(exc))
             return None
 
-    def ssi_task(self,fn):
+    def ssi_task(self,fn,message="正在执行本机SSI操作；请勿同时编辑原切片。"):
         # Modal worker; no UI callbacks or native reader access on the worker.
         # Escape/close cannot release ownership while the task is still running.
         from PySide6.QtWidgets import QProgressDialog
-        progress=QProgressDialog("正在执行本机SSI操作；请勿同时编辑原切片。","",0,0,self)
+        progress=QProgressDialog(message,"",0,0,self)
         progress.setCancelButton(None)
         progress.setWindowModality(Qt.WindowModality.ApplicationModal)
         progress.setMinimumDuration(0)
@@ -1327,6 +1331,78 @@ class MainWindow(QMainWindow):
         finally:
             timer.stop()
             pool.shutdown(wait=True)
+
+    def relocate_crop(self):
+        from .relocate import load_query,find_candidates
+        c=self.canvas
+        if c.reader is None or self.active_path is None or not self._roi_archive_valid:
+            return
+        path,_=QFileDialog.getOpenFileName(self,"选择旧裁剪图（无拼图、比例尺或标注优先）",
+            str(Path(self.source).parent),"图像 (*.png *.jpg *.jpeg *.tif *.tiff *.bmp)")
+        if not path:
+            return
+        try:
+            from PIL import Image
+            with Image.open(path) as im:
+                qw,qh=im.size
+        except Exception as exc:
+            QMessageBox.warning(self,"无法读取裁剪图",str(exc))
+            return
+        dialog=QDialog(self)
+        dialog.setWindowTitle("历史裁剪图片反向定位")
+        form=QFormLayout(dialog)
+        hint=QLabel("请指定旧图实际对应的原图像素宽高（不是缩放后文件尺寸），并选择对应荧光通道。只搜索当前场景。结果是候选，不能证明是同一区域。")
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        width,height=QLineEdit(str(qw)),QLineEdit(str(qh))
+        form.addRow("原图宽度 px",width)
+        form.addRow("原图高度 px",height)
+        channel=QComboBox()
+        channel.addItems(list(c.reader.info.channels))
+        channel.setCurrentIndex(c.channels[0])
+        form.addRow("扫描片通道",channel)
+        plane=QComboBox()
+        for label,value in (("灰度/亮度","luma"),("红","red"),("绿","green"),("蓝","blue")):
+            plane.addItem(label,value)
+        form.addRow("旧图通道",plane)
+        rotate=QComboBox()
+        rotate.addItems(["0","90","180","270"])
+        form.addRow("旧图逆时针旋转 °",rotate)
+        viewport=QCheckBox("仅在当前视野外接范围内搜索（大图建议）")
+        form.addRow(viewport)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:
+            return
+        try:
+            w,h=float(width.text()),float(height.text())
+            idx,component,angle=channel.currentIndex(),plane.currentData(),int(rotate.currentText())
+            bounds=c.bounds() if viewport.isChecked() else None
+            self.cancel_history_preview()
+            c.history_reviewed=False
+            # Suspend GUI decoding throughout matching; never concurrently access reader.
+            c.external_read=True
+            c.timer.stop()
+            c.wait_for_read()
+            reader=c.reader
+            try:
+                matches=self.ssi_task(lambda:find_candidates(reader,load_query(path,component,angle),
+                    idx,w,h,bounds=bounds,source=Path(path).name),
+                    "正在搜索历史裁剪位置；此操作不修改原始切片。")
+            finally:
+                c.external_read=False
+                c.refresh()
+                self.navigator.rebuild()
+            self.relocation_pending=True
+            self.roi_panel.show_preview([m.roi for m in matches])
+            self.roi_panel.history_note.setText(
+                f"找到 {len(matches)} 个候选（不是匹配概率）。请选择一个候选逐项对照原图；确认仅归档当前选择。"+
+                (" 低相似度或近似并列候选需特别谨慎。" if matches and (matches[0].score<.65 or len(matches)>1 and matches[0].score-matches[1].score<.03) else ""))
+        except Exception as exc:
+            self.roi_panel.history_note.setText("反向定位未完成："+str(exc))
+            QMessageBox.warning(self,"反向定位未完成",str(exc))
 
     def ssi_probe(self):
         client=self.ssi_client()
@@ -1509,13 +1585,21 @@ class MainWindow(QMainWindow):
         c=self.canvas
         if c.reader is None or not c.history_preview or not self._roi_archive_valid:
             return
-        message="请确认已将预览位置与原软件逐一核对（包括场景、比例、偏移和边界）。历史保护区不是可直接导出的原始ROI。"
+        incoming=c.history_preview
+        if self.relocation_pending:
+            index=self.roi_panel.history_pick.currentIndex()
+            if not 0<=index<len(incoming):
+                return
+            incoming=[incoming[index]]
+            message="请确认当前选择的候选与旧裁剪图实际组织结构一致。仅保存此候选保护区；不能证明图像身份。"
+        else:
+            message="请确认已将预览位置与原软件逐一核对（包括场景、比例、偏移和边界）。历史保护区不是可直接导出的原始ROI。"
         if self.history_issues:
             message+=f" 尚有 {len(self.history_issues)} 项未恢复，导入后仍需单独确认历史状态。"
         if QMessageBox.question(self,"确认历史坐标",message)!=QMessageBox.StandardButton.Yes:
             return
         try:
-            c.rois=merge_reviewed(c.rois,c.history_preview,c.reader.info)
+            c.rois=merge_reviewed(c.rois,incoming,c.reader.info)
         except ValueError as exc:
             QMessageBox.warning(self,"未导入",str(exc))
             return

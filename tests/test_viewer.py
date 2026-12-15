@@ -612,3 +612,31 @@ def test_ssi_gui_worker(app):
         assert any("SSI 只读" in a.text() for a in menu.actions())
     finally:
         w.close()
+
+
+def test_crop_relocation_preview_only(app,tmp_path):
+    from bioslide.relocate import find_candidates
+    from bioslide.reader import SlideReader,SlideInfo,Level
+    from bioslide.legacy_annotations import merge_reviewed
+    class R(SlideReader):
+        def __init__(self):
+            self.a=np.random.default_rng(3).integers(0,65535,(200,200),dtype=np.uint16)
+            super().__init__(SlideInfo((Level(200,200),),("signal",),"uint16"))
+        def _read_region(self,r,channels):
+            return self.a[r.y:r.y+r.height,r.x:r.x+r.width][None].copy()
+    w=MainWindow()
+    try:
+        reader=R()
+        w.attach(reader,"synthetic crop")
+        drain(w.canvas)
+        q=reader.a[50:90,80:120].copy()
+        rows=find_candidates(reader,q,0,40,40)
+        w.relocation_pending=True
+        w.roi_panel.show_preview([m.roi for m in rows])
+        assert not w.canvas.rois and len(w.canvas.history_preview)>1
+        assert rows[0].box==(80,50,120,90)
+        w.canvas.rois=merge_reviewed([], [rows[0].roi],reader.info)
+        w.cancel_history_preview()
+        assert len(w.canvas.rois)==1 and not w.relocation_pending
+    finally:
+        w.close()
