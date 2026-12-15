@@ -98,9 +98,9 @@ def read_geojson(path,info,*,sx=1.,sy=1.,dx=0.,dy=0.):
                 raise ValueError("无效属性")
             cls=props.get("classification") or {}
             group=props.get("bioslide_group",cls.get("name","") if isinstance(cls,dict) else "")
-            name=props.get("name","")
+            name=props.get("name",props.get("Caption",""))
             label=props.get("bioslide_label",name)
-            note=props.get("bioslide_note","")
+            note=props.get("bioslide_note",props.get("Description",""))
             if not all(isinstance(s,str) for s in (group,name,label,note)):
                 raise ValueError("无效标注文字")
             # No claim of preserving third-party IDs or export/use counts.

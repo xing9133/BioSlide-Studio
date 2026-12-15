@@ -2,7 +2,7 @@
 
 科研数字切片工作站 / Research whole-slide imaging workstation
 
-**0.5.4-dev0 — desktop viewer prototype, not a validated release.**
+**0.5.5-dev0 — desktop viewer prototype, not a validated release.**
 CPU-first, offline-first, source-preserving. Research only, not clinical diagnosis.
 Stage 2.6 metadata and viewport geometry tests passed. Real VSI and SVS fixture
 jobs passed previously; real XLEF verification remains pending.
@@ -25,3 +25,5 @@ Java and Bio-Formats JAR separately. See [Stage 3](docs/STAGE3.md).
 
 Final license pending dependency review. Public visibility does not grant reuse
 rights. Never upload unpublished or identifiable clinical data.
+
+Experimental local SSI adapter: [validation guide](docs/SSI-VALIDATION.md). Copy-only write, real vendor validation pending.
