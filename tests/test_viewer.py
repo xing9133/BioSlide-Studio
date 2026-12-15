@@ -18,12 +18,13 @@ def app():
 
 
 def drain(canvas):
-    canvas.timer.stop()
-    for _ in range(200):
-        if not canvas.pending:
-            break
+    from PySide6.QtTest import QTest
+    import time
+    deadline=time.monotonic()+20
+    while canvas.busy and time.monotonic()<deadline:
         canvas.load_next()
-    assert not canvas.pending
+        QTest.qWait(5)
+    assert not canvas.busy
     assert not canvas.message
 
 
@@ -154,6 +155,7 @@ def test_flip_navigation_and_scale(app):
     assert (c.screen_at(image)-p).manhattanLength()<1e-7
     c.zoom_at(1.5,p)
     assert (c.image_at(p)-image).manhattanLength()<1e-7
+    drain(c)
     assert w.navigator.image is not None
     target=w.navigator.target()
     QTest.mouseClick(w.navigator,Qt.MouseButton.LeftButton,pos=target.center().toPoint())
@@ -238,3 +240,68 @@ def test_preferences_and_persistent_view(app,tmp_path):
     assert (actual[0]-saved[0]).manhattanLength()<1e-7
     assert actual[1:]==saved[1:]
     other.close()
+
+
+def test_background_decode_and_stale_channel(app):
+    import threading
+    from PySide6.QtTest import QTest
+    from PySide6.QtCore import QTimer
+    class SlowReader(SyntheticReader):
+        def __init__(self):
+            super().__init__(width=512,height=512)
+            self.entered=threading.Event()
+            self.release=threading.Event()
+            self.worker_id=None
+        def _read_region(self,region,channels):
+            self.worker_id=threading.get_ident()
+            self.entered.set()
+            if not self.release.wait(5):
+                raise RuntimeError("test gate timed out")
+            return super()._read_region(region,channels)
+    w=MainWindow()
+    w.show()
+    app.processEvents()
+    reader=SlowReader()
+    try:
+        w.attach(reader,"slow synthetic")
+        c=w.canvas
+        c.load_next()
+        assert reader.entered.wait(2)
+        assert reader.worker_id!=threading.get_ident()
+        ticks=[]
+        QTimer.singleShot(0,lambda:ticks.append(1))
+        QTest.qWait(20)
+        assert ticks and c.busy
+        c.set_channels([1])
+        c.zoom_at(1.5,QPointF(100,80))
+        assert len(c.pending)<=192
+        reader.release.set()
+        drain(c)
+        for r in c.regions:
+            assert c.cache.get((r,(0,))) is None
+            a=c.cache.get((r,(1,)))
+            assert a is not None
+        assert c.cache.used_bytes<=64*1024**2
+    finally:
+        reader.release.set()
+        w.close()
+    assert reader._closed
+
+
+@pytest.mark.skipif(not os.environ.get("BIOSLIDE_VSI") or not os.environ.get("BIOSLIDE_BF_JAR"),
+                    reason="real VSI and Java fixture not configured")
+def test_real_vsi_background_gui(app):
+    from bioslide.bioformats_reader import BioFormatsReader
+    path=os.environ["BIOSLIDE_VSI"]
+    reader=BioFormatsReader(path,jar=os.environ["BIOSLIDE_BF_JAR"],series=0,z=0,t=0)
+    w=MainWindow()
+    w.show()
+    app.processEvents()
+    try:
+        w.attach(reader,path)
+        w.canvas.native_zoom()
+        drain(w.canvas)
+        assert w.canvas.cache.used_bytes>0
+        assert not w.canvas.grab().isNull()
+    finally:
+        w.close()

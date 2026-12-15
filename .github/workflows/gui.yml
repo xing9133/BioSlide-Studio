@@ -19,6 +19,8 @@ jobs:
     timeout-minutes: 20
     env:
       QT_QPA_PLATFORM: offscreen
+      BIOSLIDE_BF_JAR: ${{ github.workspace }}/bioformats_package.jar
+      BIOSLIDE_VSI: ${{ github.workspace }}/test-data/vsi/metadataTest_01.vsi
       BIOSLIDE_SVS: ${{ github.workspace }}/test-data/svs/CMU-1-Small-Region.svs
     steps:
       - uses: actions/checkout@v4
@@ -28,6 +30,16 @@ jobs:
       - name: Install Linux Qt runtime libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libglib2.0-0t64 libxkbcommon0
-      - run: python -m pip install -e ".[test,gui,tiled,openslide]"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Download Bio-Formats
+        shell: python
+        run: |
+          import os,urllib.request
+          urllib.request.urlretrieve("https://downloads.openmicroscopy.org/bio-formats/8.3.0/artifacts/bioformats_package.jar",os.environ["BIOSLIDE_BF_JAR"])
+      - run: python -m pip install -e ".[test,gui,tiled,openslide,bioformats]"
       - run: python scripts/fetch_test_samples.py svs
+      - run: python scripts/fetch_test_samples.py vsi
       - run: python -m pytest -v tests/test_viewer.py

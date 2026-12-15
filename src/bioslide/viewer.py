@@ -1,5 +1,6 @@
-"""Stage 3 desktop preview. One tile per event-loop turn; no full-frame decode."""
+"""Stage 3 desktop preview with bounded serial background decoding."""
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import math
 import os
 import sys
@@ -38,9 +39,14 @@ def preview_rgb(pixels):
     return np.ascontiguousarray(rgb.transpose(1,2,0))
 
 
+def read_preview(reader,region,channels):
+    return preview_rgb(reader.read_region(region,channels))
+
+
 class SlideCanvas(QWidget):
     changed=Signal()
     error=Signal(str)
+    overview_ready=Signal(object,str)
 
     def __init__(self,parent=None):
         super().__init__(parent)
@@ -61,15 +67,23 @@ class SlideCanvas(QWidget):
         self._drag=None
         self.pan_button=Qt.MouseButton.LeftButton
         self.wheel_inverted=False
+        self._executor=None
+        self._future=None
+        self._job=None
+        self._overview=None
+        self._epoch=0
         self.timer=QTimer(self)
-        self.timer.setInterval(1)
+        self.timer.setInterval(8)
         self.timer.timeout.connect(self.load_next)
 
     def set_reader(self,reader):
         self.timer.stop()
         self.pending.clear()
         self.regions=()
+        self._epoch+=1
+        self._overview=None
         self.cache.clear()
+        self.wait_for_read()
         if self.reader is not None:
             self.reader.close()
         self.reader=reader
@@ -175,46 +189,117 @@ class SlideCanvas(QWidget):
                 not 0<=c<len(self.reader.info.channels) for c in channels):
             raise ValueError("invalid preview channel selection")
         self.channels=channels
+        self._epoch+=1
+        self._overview=None
         self.cache.clear()
         self.refresh()
 
+    @property
+    def busy(self):
+        return bool(self.pending or self._future is not None or self._overview is not None)
+
+    def wait_for_read(self):
+        # Never close a reader while its native decoder is active. This may
+        # wait for one slow operation on file switch/close, not a whole queue.
+        if self._future is not None:
+            self._future.cancel()
+            try:
+                self._future.result()
+            except Exception:
+                pass
+        self._future=None
+        self._job=None
+
+    def shutdown(self):
+        self.set_reader(None)
+        if self._executor is not None:
+            self._executor.shutdown(wait=True,cancel_futures=True)
+            self._executor=None
+
+    def request_overview(self,region):
+        self._overview=(self._epoch,region,self.channels)
+        if not self.timer.isActive():
+            self.timer.start()
+
     def refresh(self):
-        self.timer.stop()
         self.pending.clear()
         self.regions=()
         self.message=""
         if self.reader is None:
+            self.timer.stop()
             self.update()
             return
-        self.level=choose_level(self.reader.info,1/self.zoom)
-        try:
-            self.regions=visible_tiles(self.reader.info,self.level,self.bounds(),
-                                       TILE,max_tiles=MAX_VISIBLE)
-        except ValueError:
+        # Select coarser pyramid level if viewport tile cap would be exceeded.
+        preferred=choose_level(self.reader.info,1/self.zoom)
+        self.level=preferred
+        for level in range(preferred,len(self.reader.info.levels)):
+            try:
+                self.regions=visible_tiles(self.reader.info,level,self.bounds(),
+                                           TILE,max_tiles=MAX_VISIBLE)
+                self.level=level
+                break
+            except ValueError:
+                continue
+        else:
             self.message="当前视野超过瓦片预算；请放大浏览。"
-        self.pending.extend(r for r in self.regions if self.cache.get((r,self.channels)) is None)
-        if self.pending:
+        # Prioritize viewport center. Only submit one decoder operation at a time.
+        lv=self.reader.info.levels[self.level]
+        def distance(r):
+            return ((r.x+r.width/2)*lv.downsample_x-self.center.x())**2+((r.y+r.height/2)*lv.downsample_y-self.center.y())**2
+        for r in sorted(self.regions,key=distance):
+            job=("tile",self._epoch,r,self.channels)
+            if self.cache.get((r,self.channels)) is None and job!=self._job:
+                self.pending.append(r)
+        if self.busy:
             self.timer.start()
+        else:
+            self.timer.stop()
         self.update()
         self.changed.emit()
 
     def load_next(self):
-        if not self.pending or self.reader is None:
+        if self.reader is None:
             self.timer.stop()
             return
-        region=self.pending.popleft()
-        try:
-            rgb=preview_rgb(self.reader.read_region(region,self.channels))
-            self.cache.put((region,self.channels),rgb)
-        except Exception as exc:
+        if self._future is not None:
+            if not self._future.done():
+                return
+            kind,epoch,region,channels=self._job
+            future=self._future
+            self._future=None
+            self._job=None
+            current=epoch==self._epoch and channels==self.channels
+            if current and (kind=="overview" or region in self.regions):
+                try:
+                    rgb=future.result()
+                    if kind=="overview":
+                        self.overview_ready.emit(rgb,"")
+                    else:
+                        self.cache.put((region,channels),rgb)
+                except Exception as exc:
+                    if kind=="overview":
+                        self.overview_ready.emit(None,f"缩略图读取失败：{exc}")
+                    else:
+                        self.pending.clear()
+                        self.message=f"瓦片读取失败：{exc}"
+                        self.error.emit(self.message)
+            self.update()
+            self.changed.emit()
+        if self._overview is not None:
+            epoch,region,channels=self._overview
+            self._overview=None
+            self._job=("overview",epoch,region,channels)
+        elif self.pending:
+            region=self.pending.popleft()
+            self._job=("tile",self._epoch,region,self.channels)
+        else:
             self.timer.stop()
-            self.pending.clear()
-            self.message=f"瓦片读取失败：{exc}"
-            self.error.emit(self.message)
-        if not self.pending:
-            self.timer.stop()
-        self.update()
-        self.changed.emit()
+            return
+        if self._executor is None:
+            self._executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="bioslide-decode")
+        reader=self.reader
+        channels=self._job[3]
+        self._future=self._executor.submit(read_preview,reader,region,channels)
 
     def paintEvent(self,event):
         p=QPainter(self)
@@ -313,6 +398,7 @@ class Navigator(QWidget):
         self.image=None
         self.note=""
         canvas.changed.connect(self.update)
+        canvas.overview_ready.connect(self.accept_overview)
 
     def rebuild(self):
         self.image=None
@@ -324,13 +410,19 @@ class Navigator(QWidget):
             # No full-resolution fallback or giant decode for missing pyramids.
             nbytes=lv.width*lv.height*len(channels)*np.dtype(r.info.dtype).itemsize
             if max(lv.width,lv.height)<=1024 and nbytes<=8*1024**2:
-                try:
-                    a=preview_rgb(r.read_region(Region(len(r.info.levels)-1,0,0,lv.width,lv.height),channels))
-                    self.image=QImage(a.data,lv.width,lv.height,a.strides[0],QImage.Format.Format_RGB888).copy()
-                except Exception as exc:
-                    self.note=f"缩略图读取失败：{exc}"
+                self.note="正在读取缩略图"
+                self.canvas.request_overview(Region(len(r.info.levels)-1,0,0,lv.width,lv.height))
             else:
                 self.note="无足够小的金字塔层；仅显示定位框"
+        self.update()
+
+    def accept_overview(self,a,note):
+        self.note=note
+        if a is not None:
+            h,w=a.shape[:2]
+            self.image=QImage(a.data,w,h,a.strides[0],QImage.Format.Format_RGB888).copy()
+        else:
+            self.image=None
         self.update()
 
     def target(self):
@@ -789,7 +881,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self,event):
         self.save_active_view()
-        self.canvas.set_reader(None)
+        self.canvas.shutdown()
         self.sync_magnification(force=True)
         self.navigator.rebuild()
         super().closeEvent(event)
