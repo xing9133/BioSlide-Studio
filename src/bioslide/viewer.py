@@ -12,6 +12,7 @@ from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPolygonF, QPen, QK
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
     QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox, QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QColorDialog)
 from .cache import TileCache
+from .roi import ROI, fixed_roi, dragged_roi, fits, physical_size
 from .display_recipe import BrightfieldStyle, adjust_rgb, make_recipe, parse_recipe
 from .fluorescence import default_styles, compose, ChannelStyle, sample_histogram
 from .reader import SyntheticReader, Region
@@ -58,6 +59,7 @@ class SlideCanvas(QWidget):
     error=Signal(str)
     overview_ready=Signal(object,str)
     histogram_ready=Signal(int,object,str)
+    rois_changed=Signal()
 
     def __init__(self,parent=None):
         super().__init__(parent)
@@ -78,6 +80,14 @@ class SlideCanvas(QWidget):
         self.pending=deque()
         self.message=""
         self._drag=None
+        self.rois=[]
+        self.roi_mode='pan'
+        self.roi_width=512.
+        self.roi_height=512.
+        self.roi_angle=0.
+        self.roi_start=None
+        self.roi_end=None
+        self.selected_roi=-1
         self.pan_button=Qt.MouseButton.LeftButton
         self.wheel_inverted=False
         self._executor=None
@@ -102,6 +112,10 @@ class SlideCanvas(QWidget):
         if self.reader is not None:
             self.reader.close()
         self.reader=reader
+        self.rois=[]
+        self.selected_roi=-1
+        self.roi_start=self.roi_end=None
+        self.rois_changed.emit()
         self.fluorescence=None
         self.brightfield=None
         self.channels=(0,)
@@ -360,6 +374,50 @@ class SlideCanvas(QWidget):
         else:
             self._future=self._executor.submit(read_preview,reader,region,channels,self.fluorescence,self.brightfield)
 
+    def configure_roi(self,mode,width=512,height=512,angle=0):
+        if mode not in ("pan","free","pixels","micrometres"):
+            raise ValueError("unknown ROI mode")
+        self.roi_mode=mode
+        self.roi_width,self.roi_height,self.roi_angle=width,height,angle
+        self.roi_start=self.roi_end=None
+        self._drag=None
+        self.unsetCursor()
+        self.update()
+
+    def add_roi(self,roi):
+        if self.reader is None or not fits(roi,self.reader.info):
+            raise ValueError("ROI超出切片边界；请重新选择")
+        if len(self.rois)>=500:
+            raise ValueError("每张切片最多保存500个ROI")
+        self.rois.append(roi)
+        self.selected_roi=len(self.rois)-1
+        self.rois_changed.emit()
+        self.update()
+
+    def delete_roi(self,index):
+        if 0<=index<len(self.rois):
+            self.rois.pop(index)
+            self.selected_roi=min(index,len(self.rois)-1)
+            self.rois_changed.emit()
+            self.update()
+
+    def focus_roi(self,index):
+        if 0<=index<len(self.rois):
+            roi=self.rois[index]
+            self.selected_roi=index
+            self.center=QPointF(roi.cx,roi.cy)
+            self.refresh()
+
+    def roi_from_drag(self,start,end):
+        # Screen-aligned rectangle expressed in immutable source coordinates.
+        a=self.image_at(start)
+        b=self.image_at(end)
+        u=self.inverse_vector(QPointF(1,0))
+        angle=math.degrees(math.atan2(u.y(),u.x()))
+        return dragged_roi((a.x(),a.y()),(b.x(),b.y()),
+                           abs(end.x()-start.x())/self.zoom,
+                           abs(end.y()-start.y())/self.zoom,angle)
+
     def paintEvent(self,event):
         p=QPainter(self)
         try:
@@ -383,6 +441,7 @@ class SlideCanvas(QWidget):
                            r.width*lv.downsample_x,r.height*lv.downsample_y)
                 p.drawImage(dst,image)
             p.restore()
+            self.draw_rois(p)
             self.draw_scale(p)
             if self.message:
                 p.setPen(QColor("#f5ce8c"))
@@ -390,6 +449,16 @@ class SlideCanvas(QWidget):
                            Qt.AlignmentFlag.AlignTop|Qt.TextFlag.TextWordWrap,self.message)
         finally:
             p.end()
+
+    def draw_rois(self,p):
+        for i,roi in enumerate(self.rois):
+            points=[self.screen_at(QPointF(x,y)) for x,y in roi.corners()]
+            p.setPen(QPen(QColor("#ffd65a" if i==self.selected_roi else "#57d4ee"),2 if i==self.selected_roi else 1))
+            p.drawPolygon(QPolygonF(points))
+            p.drawText(points[0]+QPointF(3,-4),f"ROI {i+1}")
+        if self.roi_start is not None and self.roi_end is not None:
+            p.setPen(QPen(QColor("#ffd65a"),1,Qt.PenStyle.DashLine))
+            p.drawRect(QRectF(self.roi_start,self.roi_end).normalized())
 
     def draw_scale(self,p):
         if not self.reader or self.width()<180:
@@ -412,6 +481,8 @@ class SlideCanvas(QWidget):
         self.refresh()
 
     def wheelEvent(self,event):
+        if self.roi_start is not None:
+            self.roi_start=self.roi_end=None
         self.setFocus(Qt.FocusReason.MouseFocusReason)
         base=1.05 if event.modifiers() & Qt.KeyboardModifier.ControlModifier else 1.25
         delta=event.angleDelta().y()/120
@@ -424,18 +495,36 @@ class SlideCanvas(QWidget):
         event.accept()
 
     def mouseDoubleClickEvent(self,event):
-        if event.button()==Qt.MouseButton.LeftButton:
+        if self.roi_mode=="pan" and event.button()==Qt.MouseButton.LeftButton:
             self._drag=None
             self.unsetCursor()
             self.zoom_at(2,event.position())
             event.accept()
 
     def mousePressEvent(self,event):
+        if self.reader is not None and self.roi_mode!="pan" and event.button()==Qt.MouseButton.LeftButton:
+            try:
+                if self.roi_mode=="free":
+                    self.roi_start=event.position()
+                    self.roi_end=event.position()
+                    self.update()
+                else:
+                    p=self.image_at(event.position())
+                    self.add_roi(fixed_roi(p.x(),p.y(),self.roi_width,self.roi_height,
+                                            self.roi_angle,self.roi_mode,self.reader.info))
+            except ValueError as exc:
+                self.error.emit(str(exc))
+            event.accept()
+            return
         if event.button()==self.pan_button:
             self._drag=event.position()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def mouseMoveEvent(self,event):
+        if self.roi_start is not None:
+            self.roi_end=event.position()
+            self.update()
+            return
         if self._drag is not None:
             delta=event.position()-self._drag
             self._drag=event.position()
@@ -443,6 +532,16 @@ class SlideCanvas(QWidget):
             self.refresh()
 
     def mouseReleaseEvent(self,event):
+        if event.button()==Qt.MouseButton.LeftButton and self.roi_start is not None:
+            start=self.roi_start
+            self.roi_start=self.roi_end=None
+            try:
+                self.add_roi(self.roi_from_drag(start,event.position()))
+            except ValueError as exc:
+                self.error.emit(str(exc))
+            self.update()
+            event.accept()
+            return
         if event.button()==self.pan_button:
             self._drag=None
             self.unsetCursor()
@@ -823,6 +922,84 @@ class BrightfieldPanel(QWidget):
         self.changed.emit(self.style() if self.mode.isChecked() else None)
 
 
+class ROIPanel(QWidget):
+    """Source-coordinate rectangle management. Export is a separate stage."""
+    def __init__(self,canvas):
+        super().__init__()
+        self.canvas=canvas
+        layout=QVBoxLayout(self)
+        self.mode=QComboBox()
+        for label,mode in (("浏览 / 平移","pan"),("自由矩形（拖动）","free"),
+                           ("固定像素尺寸（点击中心）","pixels"),("固定物理尺寸（点击中心）","micrometres")):
+            self.mode.addItem(label,mode)
+        layout.addWidget(self.mode)
+        form=QFormLayout()
+        self.width_box=QDoubleSpinBox()
+        self.height_box=QDoubleSpinBox()
+        self.angle_box=QDoubleSpinBox()
+        for box in (self.width_box,self.height_box):
+            box.setDecimals(3)
+            box.setRange(.001,1000000)
+            box.setValue(512)
+        self.angle_box.setRange(-180,180)
+        self.angle_box.setDecimals(2)
+        self.angle_box.setSuffix("°")
+        form.addRow("宽度",self.width_box)
+        form.addRow("高度",self.height_box)
+        form.addRow("原图方向",self.angle_box)
+        layout.addLayout(form)
+        self.note=QLabel("自由框选随当前视野方向；固定框按原图角度。")
+        self.note.setWordWrap(True)
+        layout.addWidget(self.note)
+        self.items=QListWidget()
+        self.items.currentRowChanged.connect(self.select_roi)
+        self.items.itemActivated.connect(lambda item:canvas.focus_roi(self.items.row(item)))
+        layout.addWidget(self.items)
+        row=QHBoxLayout()
+        locate=QPushButton("定位")
+        locate.clicked.connect(lambda:canvas.focus_roi(self.items.currentRow()))
+        remove=QPushButton("删除")
+        remove.clicked.connect(lambda:canvas.delete_roi(self.items.currentRow()))
+        row.addWidget(locate)
+        row.addWidget(remove)
+        layout.addLayout(row)
+        self.detail=QLabel("")
+        self.detail.setWordWrap(True)
+        layout.addWidget(self.detail)
+        self.mode.currentIndexChanged.connect(self.apply)
+        for box in (self.width_box,self.height_box,self.angle_box):
+            box.valueChanged.connect(self.apply)
+        canvas.rois_changed.connect(self.refresh_list)
+        self.apply()
+
+    def apply(self,*args):
+        mode=self.mode.currentData()
+        fixed=mode in ("pixels","micrometres")
+        for box in (self.width_box,self.height_box,self.angle_box):
+            box.setEnabled(fixed)
+        self.canvas.configure_roi(mode,self.width_box.value(),self.height_box.value(),self.angle_box.value())
+
+    def select_roi(self,index):
+        self.canvas.selected_roi=index
+        self.canvas.update()
+        if self.canvas.reader is not None and 0<=index<len(self.canvas.rois):
+            r=self.canvas.rois[index]
+            size=physical_size(r,self.canvas.reader.info)
+            self.detail.setText(f"中心 ({r.cx:.2f}, {r.cy:.2f}) px\n{r.width} × {r.height} px · {r.angle:g}°"+(
+                f"\n{size[0]:.3f} × {size[1]:.3f} μm" if size else "\n无物理校准"))
+        else:
+            self.detail.clear()
+
+    def refresh_list(self):
+        self.items.blockSignals(True)
+        self.items.clear()
+        for i,r in enumerate(self.canvas.rois):
+            self.items.addItem(f"ROI {i+1} · {r.width}×{r.height} px")
+        self.items.setCurrentRow(self.canvas.selected_roi)
+        self.items.blockSignals(False)
+        self.select_roi(self.canvas.selected_roi)
+
+
 class MainWindow(QMainWindow):
     def __init__(self,settings=None):
         super().__init__()
@@ -837,6 +1014,7 @@ class MainWindow(QMainWindow):
         self.states={}
         self.file_paths=set()
         self.display_states={}
+        self.roi_states={}
         self.batch_pending={}
         self.settings=settings if settings is not None else QSettings('BioSlideStudio','BioSlideStudio')
         self.remember_views=self.settings.value('remember_views',False,type=bool)
@@ -925,6 +1103,11 @@ class MainWindow(QMainWindow):
         bdock.setWidget(self.brightfield_panel)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,bdock)
         self.tabifyDockWidget(fdock,bdock)
+        self.roi_panel=ROIPanel(self.canvas)
+        rdock=QDockWidget("ROI 裁剪",self)
+        rdock.setWidget(self.roi_panel)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,rdock)
+        self.tabifyDockWidget(fdock,rdock)
         fdock.raise_()
         self.navigator=Navigator(self.canvas)
         navdock=QDockWidget("导航",self)
@@ -1087,6 +1270,11 @@ class MainWindow(QMainWindow):
         state=self.canvas.view_state()
         self.states[self.active_path]=state
         self.display_states[self.active_path]=self.current_recipe()
+        from .preferences import signature
+        try:
+            self.roi_states[self.active_path]=(signature(self.active_path,self.canvas.reader),tuple(self.canvas.rois))
+        except OSError:
+            pass
         if self.remember_views:
             import hashlib,json
             key=hashlib.sha256(self.active_path.encode("utf-8")).hexdigest()
@@ -1163,6 +1351,17 @@ class MainWindow(QMainWindow):
         self.source=str(source)
         self.active_path=path_key
         self.canvas.set_reader(reader)
+        from .preferences import signature
+        stored=self.roi_states.get(path_key)
+        if stored is not None:
+            try:
+                if stored[0]==signature(path_key,reader):
+                    self.canvas.rois=[r for r in stored[1] if fits(r,reader.info)]
+                    self.canvas.rois_changed.emit()
+            except OSError:
+                pass
+        self.roi_panel.mode.setCurrentIndex(0)
+        self.roi_panel.apply()
         state=self.states.get(path_key) or self.saved_view(path_key,reader)
         if state is not None:
             try:

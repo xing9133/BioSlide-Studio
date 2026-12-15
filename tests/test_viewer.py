@@ -426,3 +426,63 @@ def test_rgb_display_recipe_gui(app,tmp_path):
         assert w.canvas.brightfield.brightness==.1
     finally:
         w.close()
+
+
+def test_roi_gui_fixed_and_rotated(app):
+    from PySide6.QtTest import QTest
+    from PySide6.QtCore import Qt
+    from bioslide.roi import extract_native
+    w=MainWindow()
+    w.show()
+    app.processEvents()
+    try:
+        w.demo()
+        c=w.canvas
+        p=w.roi_panel
+        p.mode.setCurrentIndex(2)
+        p.width_box.setValue(128)
+        p.height_box.setValue(64)
+        QTest.mouseClick(c,Qt.MouseButton.LeftButton,pos=c.rect().center())
+        assert len(c.rois)==1
+        r=c.rois[0]
+        assert (r.width,r.height,r.angle)==(128,64,0)
+        drain(c)
+        raw=extract_native(c.reader,r,[1])
+        assert raw.shape==(1,64,128) and raw.dtype==np.uint16
+        c.set_angle(37)
+        p.mode.setCurrentIndex(1)
+        start=QPointF(c.width()/2-25,c.height()/2-20)
+        end=QPointF(c.width()/2+25,c.height()/2+20)
+        QTest.mousePress(c,Qt.MouseButton.LeftButton,pos=start.toPoint())
+        QTest.mouseMove(c,end.toPoint())
+        QTest.mouseRelease(c,Qt.MouseButton.LeftButton,pos=end.toPoint())
+        assert len(c.rois)==2
+        assert c.rois[1].angle==pytest.approx(-37)
+        assert p.items.count()==2
+        c.delete_roi(0)
+        assert p.items.count()==1
+        w.demo()
+        assert not c.rois and p.items.count()==0
+    finally:
+        w.close()
+
+
+def test_roi_state_per_file(app,tmp_path):
+    from bioslide.roi import fixed_roi
+    paths=[tmp_path/"a.tif",tmp_path/"b.tif"]
+    for path in paths:
+        tifffile.imwrite(path,np.zeros((100,120),dtype=np.uint16),tile=(16,16))
+    w=MainWindow()
+    w.show()
+    app.processEvents()
+    try:
+        w.open_path(paths[0])
+        c=w.canvas
+        roi=fixed_roi(50,50,20,30,0,"pixels",c.reader.info)
+        c.add_roi(roi)
+        w.open_path(paths[1])
+        assert not c.rois
+        w.open_path(paths[0])
+        assert c.rois==[roi]
+    finally:
+        w.close()
