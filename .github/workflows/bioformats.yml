@@ -32,3 +32,24 @@ jobs:
         run: python scripts/fetch_bioformats.py
       - run: python -m pip install -e ".[test,bioformats]"
       - run: python -m pytest -q tests/test_bioformats_reader.py tests/test_metadata_tiles.py
+
+  tissuefaxs-candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BIOSLIDE_BF_JAR: ${{ github.workspace }}/bioformats_package.jar
+      BIOSLIDE_BF_VERSION: '8.5.0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: python scripts/fetch_bioformats.py
+      - run: python -m pip install -e ".[test,bioformats]"
+      - run: python -m pytest -q tests/test_bioformats_reader.py tests/test_vendor_bundle.py
+      - name: Verify upstream TissueFAXS reader availability
+        run: python scripts/check_tissuefaxs_reader.py

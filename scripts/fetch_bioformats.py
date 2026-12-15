@@ -6,8 +6,11 @@ import time
 import urllib.request
 import zipfile
 
-URL="https://downloads.openmicroscopy.org/bio-formats/8.3.0/artifacts/bioformats_package.jar"
-SIZE=53812386
+VERSION=os.environ.get("BIOSLIDE_BF_VERSION","8.3.0")
+SIZES={"8.3.0":53812386,"8.5.0":53843906}
+if VERSION not in SIZES:raise ValueError("unapproved CI Bio-Formats version")
+URL=f"https://downloads.openmicroscopy.org/bio-formats/{VERSION}/artifacts/bioformats_package.jar"
+SIZE=SIZES[VERSION]
 
 def main():
     dest=Path(os.environ["BIOSLIDE_BF_JAR"])
