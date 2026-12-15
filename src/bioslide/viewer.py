@@ -1316,6 +1316,7 @@ class HistogramView(QWidget):
         self.data=None
         self.window=None
         self._drag_handle=None
+        self._drag_extent=None
         self.setMinimumHeight(115)
         self.setToolTip("采样后拖动青色下限或橙色上限；仅调整显示")
         self.setMouseTracking(True)
@@ -1325,6 +1326,7 @@ class HistogramView(QWidget):
         self.update()
 
     def extent(self):
+        if self._drag_extent is not None:return self._drag_extent
         if not self.data:return None
         a,b=float(self.data["edges"][0]),float(self.data["edges"][-1])
         if self.window:a,b=min(a,self.window[0]),max(b,self.window[1])
@@ -1340,6 +1342,7 @@ class HistogramView(QWidget):
 
     def mousePressEvent(self,event):
         if event.button()!=Qt.MouseButton.LeftButton or not self.data or not self.window:return
+        self._drag_extent=self.extent()
         self._drag_handle=min(("low","high"),key=lambda n:abs(event.position().x()-self.x_at(self.window[0 if n=="low" else 1])))
         self.setCursor(Qt.CursorShape.SizeHorCursor)
         self.window_dragged.emit(self._drag_handle,self.value_at(event.position().x()))
@@ -1354,8 +1357,10 @@ class HistogramView(QWidget):
         if self._drag_handle and event.button()==Qt.MouseButton.LeftButton:
             self.window_dragged.emit(self._drag_handle,self.value_at(event.position().x()))
             self._drag_handle=None
+            self._drag_extent=None
             self.unsetCursor()
             self.drag_finished.emit()
+            self.update()
             event.accept()
 
     def paintEvent(self,event):
@@ -1532,7 +1537,7 @@ class FluorescencePanel(QWidget):
         for widget in (self.row_widget,self.show_all,self.hide_all,self.low,self.high,self.gamma,self.apply_button,self.histogram,self.auto_button,self.reset_window_button,self.reset,*self.window_sliders.values()):
             widget.setEnabled(not locked)
         self.mode.setEnabled(not self.lock.isChecked() and not self.compare.isChecked())
-        self.lock.setEnabled(not self.compare.isChecked())
+        self.lock.setEnabled(not self.compare.isChecked() and (self.mode.isChecked() or self.lock.isChecked()))
         self.compare.setEnabled(self.mode.isChecked())
         if locked and self.styles:
             index=self.window_channel.currentIndex()
@@ -1577,6 +1582,7 @@ class FluorescencePanel(QWidget):
         self.auto_pending=False
         self.histogram.data=None
         self.histogram._drag_handle=None
+        self.histogram._drag_extent=None
         self.histogram.update()
         self.sample_note.setText("固定网格采样；非全图统计。")
         if 0<=index<len(self.styles):
@@ -2232,6 +2238,8 @@ class MainWindow(QMainWindow):
         self._roi_saved_raw=None
         self._measurement_source=None
         self.batch_pending={}
+        self.locked_display_paths=set()
+        self.batch_lock_pending=set()
         self.settings=settings if settings is not None else QSettings('BioSlideStudio','BioSlideStudio')
         self.remember_views=self.settings.value('remember_views',False,type=bool)
         from PySide6.QtCore import QStandardPaths
@@ -2360,6 +2368,7 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,dock)
         self.fluorescence_panel=FluorescencePanel()
         self.fluorescence_panel.changed.connect(self.apply_fluorescence)
+        self.fluorescence_panel.lock.toggled.connect(self.remember_display_lock)
         self.fluorescence_panel.sample_requested.connect(self.canvas.request_histogram)
         self.canvas.histogram_ready.connect(self.fluorescence_panel.receive_sample)
         scroll=QScrollArea()
@@ -2574,7 +2583,7 @@ class MainWindow(QMainWindow):
         action.triggered.connect(self.export_overview_figure)
         color_menu=self.menuBar().addMenu("调色方案")
         for title,callback in (("保存当前方案",self.export_recipe),("导入并应用方案",self.import_recipe),
-                               ("同步至列表内切片",self.sync_batch),("清除待同步任务",self.clear_batch)):
+                               ("同步至列表内切片",self.sync_batch),("同步并锁定荧光参数",self.sync_and_lock_batch),("清除待同步任务",self.clear_batch)):
             action=color_menu.addAction(title)
             action.triggered.connect(callback)
 
@@ -4007,13 +4016,20 @@ class MainWindow(QMainWindow):
             except (OSError,ValueError,TypeError,KeyError) as exc:
                 QMessageBox.warning(self,"方案不兼容",str(exc))
 
-    def queue_batch(self):
+    def remember_display_lock(self,locked):
+        if self.active_path is None:return
+        if locked:self.locked_display_paths.add(self.active_path)
+        else:self.locked_display_paths.discard(self.active_path)
+
+    def queue_batch(self,*,lock=False):
         record=self.current_recipe()
         if record is None:
             return 0
         for path in self.file_paths:
             if path!=self.active_path:
                 self.batch_pending[path]=record
+                if lock:self.batch_lock_pending.add(path)
+                else:self.batch_lock_pending.discard(path)
         return len(self.batch_pending)
 
     def sync_batch(self):
@@ -4024,8 +4040,18 @@ class MainWindow(QMainWindow):
             count=self.queue_batch()
             self.statusBar().showMessage(f"{count} 张切片待打开时同步",5000)
 
+    def sync_and_lock_batch(self):
+        if self.active_path is None or self.canvas.fluorescence is None:
+            self.statusBar().showMessage("请先打开真实切片并启用荧光调色",5000);return
+        if self.fluorescence_panel.compare.isChecked():return
+        if QMessageBox.question(self,"同步并锁定","将当前荧光参数同步到现有列表；仅通道、顺序和位深兼容的切片应用并锁定。请先确认采集条件一致。")!=QMessageBox.StandardButton.Yes:return
+        count=self.queue_batch(lock=True)
+        self.fluorescence_panel.lock.setChecked(True)
+        self.statusBar().showMessage(f"当前参数已锁定；{count} 张切片待打开时核对并锁定",5000)
+
     def clear_batch(self):
         self.batch_pending.clear()
+        self.batch_lock_pending.clear()
         self.statusBar().showMessage("已清除待同步任务",4000)
 
     def load_preferences(self):
@@ -4295,12 +4321,16 @@ class MainWindow(QMainWindow):
         self.fluorescence_panel.configure(reader.info.channels,reader.info.dtype,allowed)
         self.brightfield_panel.restore(BrightfieldStyle(),False,emit=False)
         self.brightfield_panel.setEnabled(names[:3]==("red","green","blue") and self.canvas.channels==(0,1,2))
+        lock_on_open=path_key in self.batch_lock_pending or path_key in self.locked_display_paths
+        self.batch_lock_pending.discard(path_key)
         record=self.batch_pending.pop(path_key,None) or self.display_states.get(path_key)
         recipe_error=None
         if record is not None:
             try:
                 self.apply_recipe(record)
+                if lock_on_open and self.fluorescence_panel.mode.isChecked():self.fluorescence_panel.lock.setChecked(True)
             except (ValueError,TypeError,KeyError) as exc:
+                self.locked_display_paths.discard(path_key)
                 recipe_error=str(exc)
         self.angle_box.blockSignals(True)
         self.angle_box.setValue(self.canvas.angle)
