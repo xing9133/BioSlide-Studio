@@ -7,12 +7,13 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPolygonF, QPen
+from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPolygonF, QPen, QKeySequence
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
-    QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox)
+    QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit)
 from .cache import TileCache
 from .reader import SyntheticReader, Region
 from .geometry import scale_bar
+from .magnification import objective_value, optical_to_zoom, zoom_to_optical, ZOOM_MIN, ZOOM_MAX
 from .tiles import choose_level, visible_tiles
 from .open_slide import open_slide, select_backend, BIOFORMATS, OPENSLIDE, TIFF
 
@@ -43,6 +44,7 @@ class SlideCanvas(QWidget):
     def __init__(self,parent=None):
         super().__init__(parent)
         self.setMinimumSize(320,240)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.reader=None
         self.center=QPointF()
         self.angle=0.0
@@ -157,7 +159,8 @@ class SlideCanvas(QWidget):
         if self.reader is None or not math.isfinite(factor) or factor<=0:
             return
         anchor=self.image_at(p)
-        self.zoom=min(32.,max(1e-9,self.zoom*factor))
+        dpr=self.devicePixelRatioF()
+        self.zoom=min(ZOOM_MAX/dpr,max(ZOOM_MIN/dpr,self.zoom*factor))
         self.center=anchor-self.inverse_vector((p-QPointF(self.width()/2,self.height()/2))/self.zoom)
         self.refresh()
 
@@ -262,8 +265,21 @@ class SlideCanvas(QWidget):
         self.refresh()
 
     def wheelEvent(self,event):
-        self.zoom_at(1.25**(event.angleDelta().y()/120),event.position())
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        base=1.05 if event.modifiers() & Qt.KeyboardModifier.ControlModifier else 1.25
+        delta=event.angleDelta().y()/120
+        if not delta and not event.pixelDelta().isNull():
+            delta=event.pixelDelta().y()/120
+        if delta:
+            self.zoom_at(base**max(-32,min(32,delta)),event.position())
         event.accept()
+
+    def mouseDoubleClickEvent(self,event):
+        if event.button()==Qt.MouseButton.LeftButton:
+            self._drag=None
+            self.unsetCursor()
+            self.zoom_at(2,event.position())
+            event.accept()
 
     def mousePressEvent(self,event):
         if event.button()==Qt.MouseButton.LeftButton:
@@ -403,6 +419,28 @@ class MainWindow(QMainWindow):
         self.zoom_box.setKeyboardTracking(False)
         self.zoom_box.editingFinished.connect(self.apply_zoom)
         bar.addWidget(self.zoom_box)
+        self.addToolBarBreak()
+        magbar=QToolBar("倍率控制",self)
+        magbar.setMovable(False)
+        self.addToolBar(magbar)
+        magbar.addWidget(QLabel("等效倍率 "))
+        self.mag_box=QLineEdit()
+        self.mag_box.setMaximumWidth(110)
+        self.mag_box.setPlaceholderText("无倍率元数据")
+        self.mag_box.setToolTip("自由输入63、63.25等数字；100%原始像素对应扫描物镜倍率。")
+        self.mag_box.setEnabled(False)
+        self.mag_box.editingFinished.connect(self.apply_magnification)
+        magbar.addWidget(self.mag_box)
+        magbar.addWidget(QLabel(" ×  "))
+        self.mag_actions=[]
+        for value in (2.5,5,10,20,40,80):
+            a=QAction(f"{value:g}×",self)
+            a.setEnabled(False)
+            a.triggered.connect(lambda checked=False,n=value:self.set_magnification(n))
+            self.mag_actions.append((value,a))
+            magbar.addAction(a)
+        self.mag_note=QLabel("仅像素缩放")
+        magbar.addWidget(self.mag_note)
         self.files=QListWidget()
         self.files.itemActivated.connect(lambda item:self.open_path(item.data(Qt.ItemDataRole.UserRole)))
         left=QDockWidget("切片列表（双击切换）",self)
@@ -426,6 +464,42 @@ class MainWindow(QMainWindow):
         self.canvas.error.connect(lambda msg:self.statusBar().showMessage(msg))
         self.statusBar().showMessage("CPU 浏览原型 · 原始文件只读")
         self.setAcceptDrops(True)
+
+    def objective(self):
+        return objective_value(getattr(self.canvas.reader,"objective_power",None))
+
+    def set_magnification(self,value):
+        obj=self.objective()
+        if obj is None:
+            return False
+        try:
+            physical_zoom=optical_to_zoom(value,obj)
+        except ValueError as exc:
+            self.statusBar().showMessage(str(exc),5000)
+            self.sync_magnification(force=True)
+            return False
+        desired=physical_zoom/self.canvas.devicePixelRatioF()
+        self.zoom_center(desired/self.canvas.zoom)
+        self.sync_magnification(force=True)
+        return True
+
+    def apply_magnification(self):
+        value=self.mag_box.text().strip().rstrip("xX×").strip()
+        self.set_magnification(value)
+
+    def sync_magnification(self,force=False):
+        obj=self.objective()
+        self.mag_box.setEnabled(obj is not None)
+        for value,action in self.mag_actions:
+            action.setEnabled(obj is not None and ZOOM_MIN<=value/obj<=ZOOM_MAX)
+        if obj is None:
+            self.mag_box.clear()
+            self.mag_note.setText("无物镜元数据；使用百分比缩放")
+            return
+        value=zoom_to_optical(self.canvas.zoom*self.canvas.devicePixelRatioF(),obj)
+        if force or not self.mag_box.hasFocus() or not self.mag_box.isModified():
+            self.mag_box.setText(f"{value:.10g}")
+        self.mag_note.setText(f"原始物镜 {obj:g}× · "+("数字放大" if value>obj else "等效显示倍率"))
 
     def apply_zoom(self):
         if self.canvas.reader is not None:
@@ -460,6 +534,7 @@ class MainWindow(QMainWindow):
         self.angle_box.setValue(self.canvas.angle)
         self.angle_box.blockSignals(False)
         self.navigator.rebuild()
+        self.sync_magnification(force=True)
         self.update_status()
 
     def demo(self):
@@ -474,6 +549,7 @@ class MainWindow(QMainWindow):
         r=self.canvas.reader
         if r is None:
             return
+        self.sync_magnification()
         self.zoom_box.blockSignals(True)
         if not self.zoom_box.hasFocus():
             self.zoom_box.setValue(self.canvas.zoom*self.canvas.devicePixelRatioF()*100)
@@ -596,6 +672,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self,event):
         self.canvas.set_reader(None)
+        self.sync_magnification(force=True)
         self.navigator.rebuild()
         super().closeEvent(event)
 

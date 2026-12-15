@@ -163,3 +163,42 @@ def test_flip_navigation_and_scale(app):
     assert not c.flip_x and not c.flip_y and c.angle==0
     drain(c)
     w.close()
+
+
+def test_free_magnification_and_wheel(app):
+    from PySide6.QtCore import QPoint,Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtTest import QTest
+    w=MainWindow()
+    w.show()
+    app.processEvents()
+    reader=SyntheticReader(width=4096,height=3072)
+    reader.objective_power=40.0  # explicit synthetic calibration for UI test only
+    w.attach(reader,"synthetic 40x")
+    c=w.canvas
+    assert w.mag_box.isEnabled()
+    w.mag_box.setFocus()
+    w.mag_box.selectAll()
+    QTest.keyClicks(w.mag_box,"63.25")
+    QTest.keyClick(w.mag_box,Qt.Key.Key_Return)
+    assert c.zoom*c.devicePixelRatioF()==pytest.approx(63.25/40)
+    assert float(w.mag_box.text())==pytest.approx(63.25)
+    pos=QPointF(100,80)
+    anchor=c.image_at(pos)
+    for mods,factor in [(Qt.KeyboardModifier.NoModifier,1.25),(Qt.KeyboardModifier.ControlModifier,1.05)]:
+        previous=c.zoom
+        ev=QWheelEvent(pos,pos,QPoint(0,0),QPoint(0,120),Qt.MouseButton.NoButton,mods,Qt.ScrollPhase.NoScrollPhase,False)
+        QApplication.sendEvent(c,ev)
+        assert c.zoom==pytest.approx(previous*factor)
+        assert (c.image_at(pos)-anchor).manhattanLength()<1e-7
+        assert float(w.mag_box.text())==pytest.approx(c.zoom*c.devicePixelRatioF()*40)
+    before=c.zoom
+    assert not w.set_magnification("0")
+    assert not w.set_magnification("9999999")
+    assert c.zoom==before
+    assert w.set_magnification(63)
+    assert c.zoom*c.devicePixelRatioF()==pytest.approx(63/40)
+    w.demo()
+    assert not w.mag_box.isEnabled()
+    assert all(not a.isEnabled() for _,a in w.mag_actions)
+    w.close()

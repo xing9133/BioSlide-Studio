@@ -3,7 +3,7 @@ from pathlib import Path
 from math import prod
 import numpy as np
 import tifffile
-from .metadata import ome_metadata, tiff_resolution
+from .metadata import ome_metadata, tiff_resolution, ome_objective
 from .reader import SlideReader, SlideInfo, Level, UnsupportedLayout, RegionTooLarge
 
 
@@ -44,6 +44,7 @@ class TiledTiffReader(SlideReader):
                     raise UnsupportedLayout("inconsistent level dtype/channels")
                 levels.append(Level(w,h,base_w/w,base_h/h))
                 self._arrays.append(a)
+            self.objective_power=ome_objective(self._tif.ome_metadata,series)
             px,py,ome_names=ome_metadata(self._tif.ome_metadata,series,len(names))
             # OME physical metadata takes precedence. Fall back only to explicit TIFF units.
             if not self._tif.ome_metadata:

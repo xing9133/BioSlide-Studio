@@ -53,3 +53,26 @@ def tiff_resolution(page):
         v=positive(value)
         return positive(factor/v) if v is not None else None
     return axis("X"),axis("Y")
+
+
+def ome_objective(xml,series):
+    if not xml:
+        return None
+    try:
+        root=ET.fromstring(xml)
+        image=root.findall("{*}Image")[series]
+        instrument=image.find("{*}InstrumentRef")
+        objective=image.find("{*}ObjectiveSettings")
+        if instrument is None or objective is None:
+            return None
+        iid,oid=instrument.get("ID"),objective.get("ID")
+        if not iid or not oid:
+            return None
+        for inst in root.findall("{*}Instrument"):
+            if inst.get("ID")==iid:
+                for obj in inst.findall("{*}Objective"):
+                    if obj.get("ID")==oid:
+                        return positive(obj.get("NominalMagnification"))
+    except (ET.ParseError,IndexError,AttributeError):
+        pass
+    return None

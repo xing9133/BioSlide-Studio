@@ -7,6 +7,7 @@ from pathlib import Path
 from math import isfinite
 from operator import index
 import numpy as np
+from .magnification import objective_value
 from .reader import SlideReader, SlideInfo, Level, ReaderError, UnsupportedLayout, RegionTooLarge
 
 _TYPES = {0: "i1", 1: "u1", 2: "i2", 3: "u2", 4: "i4", 5: "u4",
@@ -54,6 +55,25 @@ def _physical(metadata, series, axis, unit):
     return value if isfinite(value) and value > 0 else None
 
 
+def _objective(meta,series):
+    # Resolve explicit objective/instrument references; never guess by MPP.
+    try:
+        target=meta.getObjectiveSettingsID(series)
+        instrument=meta.getImageInstrumentRef(series)
+        if target is None or instrument is None:
+            return None
+        for i in range(int(meta.getInstrumentCount())):
+            if str(meta.getInstrumentID(i))!=str(instrument):
+                continue
+            for j in range(int(meta.getObjectiveCount(i))):
+                if str(meta.getObjectiveID(i,j))==str(target):
+                    return objective_value(meta.getObjectiveNominalMagnification(i,j))
+    except Exception:
+        # Optional metadata can be absent or unsupported by a vendor reader.
+        return None
+    return None
+
+
 class BioFormatsReader(SlideReader):
     def __init__(self, path, *, jar, series, z, t, heap_mib=512, **kwargs):
         path = Path(path).resolve()
@@ -97,6 +117,7 @@ class BioFormatsReader(SlideReader):
                 w, h = int(r.getSizeX()), int(r.getSizeY())
                 levels.append(Level(w, h, base_w/w, base_h/h))
             r.setResolution(0)
+            self.objective_power=_objective(meta,series)
             if self._samples == 3:
                 names = ("Red", "Green", "Blue")
             else:
