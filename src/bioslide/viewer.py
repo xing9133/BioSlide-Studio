@@ -1569,7 +1569,7 @@ class FluorescencePanel(QWidget):
         # Histogram-bin bounds, not exact sensor saturation or full-slide statistics.
         certain=sum(n for i,n in enumerate(counts) if edges[i]>=high)
         possible=sum(n for i,n in enumerate(counts) if edges[i+1]>=high)
-        self.clip_note.setText(f"采样像素达到显示上限：{certain/total:.1%}–{possible/total:.1%}（分箱估计；非采集饱和率）")
+        self.clip_note.setText(f"采样像素达到已设置显示上限：{certain/total:.1%}–{possible/total:.1%}（分箱估计；非采集饱和率）")
 
     def histogram_changed(self,name,value):
         if self.lock.isChecked() or self.compare.isChecked():return
@@ -3796,6 +3796,7 @@ class MainWindow(QMainWindow):
             run_modal_task(self,lambda:prepare_handoff(reader,selected,target,source=source,engine=engine,mode=input_mode,aliases=aliases,expected_source=expected,cancel=cancel),
                           "正在提取分析用原始ROI；不会运行算法或修改源文件。",cancel=cancel)
             self.export_aliases[key]=aliases
+            if self.fluorescence_panel.isEnabled():self.fluorescence_panel.set_aliases(aliases)
             if not self.record_published_rois(selected,target):return
             result=QMessageBox.question(self,"交接包已生成",
                  f"目标：{ENGINES[engine]['name']}；{len(selected)} 个视野。\n是否启动已配置的对应工作站进行通道映射？选择否仅打开交接目录。")
@@ -3954,6 +3955,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self,"名称无效",str(exc))
             return
         self.export_aliases[alias_key]=aliases
+        if self.fluorescence_panel.isEnabled():self.fluorescence_panel.set_aliases(aliases)
         parent=QFileDialog.getExistingDirectory(self,"选择导出文件夹")
         if not parent:
             return
