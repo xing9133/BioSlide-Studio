@@ -15,8 +15,24 @@ def main():
     p.add_argument("--z",type=int)
     p.add_argument("--t",type=int)
     p.add_argument("--roi",type=int,nargs=5,metavar=("LEVEL","X","Y","W","H"))
+    p.add_argument("--list-series",action="store_true")
     a=p.parse_args()
     backend=select_backend(a.path) if a.backend=="auto" else a.backend
+    if a.list_series:
+        if backend=="bioformats":
+            if not a.jar:
+                p.error("--list-series requires --jar for Bio-Formats")
+            from .bioformats_reader import list_series
+            rows=list_series(a.path,jar=a.jar)
+        elif backend in ("tiff","tiled-tiff"):
+            import tifffile
+            with tifffile.TiffFile(a.path) as tif:
+                rows=[{"series":i,"name":s.name,"axes":s.axes,"shape":s.shape,
+                       "levels":len(s.levels)} for i,s in enumerate(tif.series)]
+        else:
+            p.error("series listing not supported for this backend")
+        print(json.dumps(rows,indent=2,ensure_ascii=False))
+        return
     with open_slide(a.path,backend=backend,jar=a.jar,series=a.series,z=a.z,t=a.t) as r:
         data=asdict(r.info)
         data["backend"]=backend

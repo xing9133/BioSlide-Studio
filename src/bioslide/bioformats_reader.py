@@ -134,3 +134,27 @@ class BioFormatsReader(SlideReader):
 
     def _close(self):
         self._reader.close()
+
+
+def list_series(path,*,jar,heap_mib=512):
+    """Enumerate all scenes without reading pixel arrays."""
+    path=Path(path).resolve()
+    if not path.is_file():
+        raise ReaderError(f"Input file not found: {path}")
+    r,meta,unit,version=_open_java(jar,heap_mib)
+    try:
+        r.setFlattenedResolutions(False)
+        r.setMetadataStore(meta)
+        r.setId(str(path))
+        result=[]
+        for i in range(int(r.getSeriesCount())):
+            r.setSeries(i)
+            r.setResolution(0)
+            result.append({"series":i,"name":str(meta.getImageName(i) or f"Series {i+1}"),
+                "width":int(r.getSizeX()),"height":int(r.getSizeY()),
+                "size_c":int(r.getSizeC()),"size_z":int(r.getSizeZ()),"size_t":int(r.getSizeT()),
+                "levels":int(r.getResolutionCount()),"pixel_size_x_um":_physical(meta,i,"X",unit),
+                "pixel_size_y_um":_physical(meta,i,"Y",unit),"indexed":bool(r.isIndexed())})
+        return result
+    finally:
+        r.close()
