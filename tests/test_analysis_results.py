@@ -28,6 +28,14 @@ def test_quant_return_and_mask(tmp_path):
         entry=receipt(h,result,rows)
         assert merge_receipts([entry],[entry])==[entry]
         assert recheck([entry],source,reader,[roi])== (rows,[])
+        legacy={k:v for k,v in entry.items() if k!="manifest_sha256"}
+        assert merge_receipts([legacy],[entry])==[entry]
+        altered={**report,"extra_note":"changed manifest only"}
+        write(case/"manifest.json",altered)
+        valid,issues=recheck([entry],source,reader,[roi])
+        assert not valid and "清单发生变化" in issues[0]
+        write(case/"manifest.json",report)
+        assert recheck([entry],source,reader,[roi])==(rows,[])
         assert np.all(load_mask(rows[0],"labels.tif",alpha=255)[...,3]==255)
         assert np.all(load_mask(rows[0],"labels.tif")[...,3]==105)
         from dataclasses import replace

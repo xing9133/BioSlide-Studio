@@ -65,7 +65,20 @@ def verify(root,svs):
         assert rows[0].metrics
         assert rows[0].masks
         for key in rows[0].masks:assert load_mask(rows[0],key).shape[:2]==(rois[0].height,rois[0].width)
-        assert recheck([receipt(h,result,rows)],source,reader,rois)==(rows,[])
+        ref=receipt(h,result,rows)
+        assert recheck([ref],source,reader,rois)==(rows,[])
+        # Validate a real output reference through the same project serializer.
+        # The synthetic source has a .tif name and only the reader supplies its pixels.
+        from bioslide.project_archive import save_project,load_project,restore_entry
+        from bioslide.roi_archive import encode_archive
+        entry={"path":str(Path(source).resolve()),"archive":encode_archive(source,reader,rois),
+               "view":None,"recipe":None,"result_receipts":[ref]}
+        project=root/(name+".bioslide")
+        save_project(project,[entry])
+        saved=load_project(project)[0]
+        restored,_,_=restore_entry(saved,source,reader,[])
+        assert restored==rois
+        assert recheck(saved["result_receipts"],source,reader,restored)==(rows,[])
         return {"engine":rows[0].engine,"algorithm":rows[0].algorithm,"field_id":rows[0].field_id,"mask_names":list(rows[0].masks)}
     source=root/"synthetic-source.tif"
     with SyntheticReader(width=400,height=400) as reader:
