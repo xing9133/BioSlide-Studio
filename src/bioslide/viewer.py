@@ -1318,6 +1318,10 @@ class MainWindow(QMainWindow):
         for engine in ENGINES:
             action=analysis_menu.addAction("发送ROI至 "+ENGINES[engine]["name"]+"…")
             action.triggered.connect(lambda checked=False,e=engine:self.analysis_handoff(e))
+        action=analysis_menu.addAction("配置本地工作站…")
+        action.triggered.connect(self.configure_analysis_engines)
+        action=analysis_menu.addAction("打开已有交接包至对应工作站…")
+        action.triggered.connect(self.open_analysis_package)
         action=analysis_menu.addAction("核验定量交接包…")
         action.triggered.connect(self.check_analysis_handoff)
         color_menu=self.menuBar().addMenu("调色方案")
@@ -1782,6 +1786,52 @@ class MainWindow(QMainWindow):
             c.history_reviewed=True
             self.roi_panel.history_note.setText("历史状态已由用户确认（本次打开有效）")
 
+    def configure_analysis_engines(self):
+        dialog=QDialog(self)
+        dialog.setWindowTitle("独立定量工作站 · 本机环境")
+        form=QFormLayout(dialog)
+        note=QLabel("仅配置可信本机Python解释器和Adaptive Lab源码入口。Quant Pro须在对应环境安装最新版；不自动安装或下载。")
+        note.setWordWrap(True);form.addRow(note)
+        fields={}
+        for key,title in (("quant-pro/python","Quant Pro Python"),("adaptive-lab/python","Adaptive Lab Python"),("adaptive-lab/app","Adaptive Lab app.py")):
+            row=QHBoxLayout()
+            field=QLineEdit(str(self.settings.value("analysis/"+key,"")))
+            field.setReadOnly(True);fields[key]=field
+            button=QPushButton("选择…")
+            def choose(checked=False,k=key,w=field):
+                p,_=QFileDialog.getOpenFileName(dialog,"选择可信本机文件",w.text(),"Python源码 (app.py)" if k.endswith("/app") else "所有文件 (*)")
+                if p:w.setText(p)
+            button.clicked.connect(choose);row.addWidget(field);row.addWidget(button);form.addRow(title,row)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);form.addRow(buttons)
+        if dialog.exec()==QDialog.DialogCode.Accepted:
+            for key,field in fields.items():self.settings.setValue("analysis/"+key,field.text())
+            self.settings.sync()
+
+    def open_analysis_package(self):
+        folder=QFileDialog.getExistingDirectory(self,"选择本地定量交接包")
+        if not folder:return
+        try:
+            meta=self.ssi_task(lambda:verify_handoff(folder),"正在核验交接文件…")
+            engine=meta["engine"]
+            if QMessageBox.question(self,"打开对应工作站",f"此交接包明确选择了 {ENGINES[engine]['name']}。启动该工作站？不会自动分析。")!=QMessageBox.StandardButton.Yes:return
+            self.start_analysis_receiver(engine,folder)
+        except Exception as exc:QMessageBox.warning(self,"未启动",str(exc))
+
+    def start_analysis_receiver(self,engine,folder):
+        from .analysis_launch import launch_receiver
+        python=str(self.settings.value("analysis/"+engine+"/python",""))
+        app=str(self.settings.value("analysis/adaptive-lab/app",""))
+        if not python or (engine=="adaptive-lab" and not app):
+            self.configure_analysis_engines()
+            python=str(self.settings.value("analysis/"+engine+"/python",""))
+            app=str(self.settings.value("analysis/adaptive-lab/app",""))
+        if not python or (engine=="adaptive-lab" and not app):return
+        try:
+            self.ssi_task(lambda:launch_receiver(engine,python,folder,app),"正在核验交接包并启动本机工作站…")
+            self.statusBar().showMessage("已发起启动请求；请在目标工作站完成映射。",6000)
+        except Exception as exc:QMessageBox.warning(self,"启动失败（交接包已保留）",str(exc))
+
     def check_analysis_handoff(self):
         folder=QFileDialog.getExistingDirectory(self,"选择已有定量交接包")
         if not folder:
@@ -1878,8 +1928,11 @@ class MainWindow(QMainWindow):
             self.export_aliases[key]=aliases
             for roi in selected:
                 c.mark_exported(roi.uid)
-            if QMessageBox.question(self,"交接包已生成",
-                 f"目标：{ENGINES[engine]['name']}；{len(selected)} 个视野。\n请在目标工作站手动导入图像并选择算法。\n是否打开交接目录？") == QMessageBox.StandardButton.Yes:
+            result=QMessageBox.question(self,"交接包已生成",
+                 f"目标：{ENGINES[engine]['name']}；{len(selected)} 个视野。\n是否启动已配置的对应工作站进行通道映射？选择否仅打开交接目录。")
+            if result==QMessageBox.StandardButton.Yes:
+                self.start_analysis_receiver(engine,target)
+            else:
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
         except Exception as exc:
             QMessageBox.warning(self,"交接未完成",str(exc))

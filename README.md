@@ -2,7 +2,7 @@
 
 科研数字切片工作站 / Research whole-slide imaging workstation
 
-**0.6.0-dev0 — desktop viewer prototype, not a validated release.**
+**0.6.1-dev0 — desktop viewer prototype, not a validated release.**
 CPU-first, offline-first, source-preserving. Research only, not clinical diagnosis.
 Stage 2.6 metadata and viewport geometry tests passed. Real VSI and SVS fixture
 jobs passed previously; real XLEF verification remains pending.
@@ -37,3 +37,5 @@ Multi-slide project snapshots (.bioslide): see docs/PROJECT-ARCHIVE.md. CI pendi
 Multi-ROI batch export, export-only channel aliases and rectangle geometry CSV submitted; see docs/STAGE5.md. CI pending.
 
 Stage 6.1 explicit dual-engine local analysis handoff: [guide](docs/ANALYSIS-BRIDGE.md). Not a direct receiver integration or quantitative validation.
+
+Stage 6.2–6.4 receiver adapters and explicit local launcher submitted across three repositories; validation pending.
