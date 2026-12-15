@@ -817,6 +817,8 @@ def test_workspace_compact_and_quick_roi(app,tmp_path):
         w.quick_roi_mode("free")
         assert not w.compact_action.isChecked()
         assert not w._roi_dock.isHidden() and w.canvas.roi_mode=="free"
+        assert w.roi_scroll.widget() is w.roi_panel
+        assert w.roi_scroll.widgetResizable()
         w.quick_roi_mode("pan")
         assert w.canvas.roi_mode=="pan"
         w.reset_workspace()

@@ -44,3 +44,5 @@ Stage 7 接口范围见 [IMAGE-LAYOUT-BRIDGE.md](IMAGE-LAYOUT-BRIDGE.md)。
 0.7.4: TissueFAXS .aqproj/.tfcyto experimental route requires Bio-Formats 8.5+, existing 8.3 baseline retained. Leica/VSI/TissueFAXS reported-file identity and local acceptance script added. See [VENDOR-PROJECTS.md](VENDOR-PROJECTS.md). Real TissueFAXS/XLEF validation pending. 0.7.3 corrected foundation, GUI, TIFF, Java and public VSI/SVS tests passed.
 
 0.8.0 Stage 9.1: freeze scope, offline CPU core, exact uint8/uint16 display fast paths, non-mutating paint cache reads, no-op display setting avoids invalidation, workspace quick actions and reversible compact layout. Separate descriptive preview benchmark, no FPS or total-RSS claim. Existing 8.3/8.5 CI passed, real TissueFAXS pending. No new algorithm or paid API. License/distribution review remains required before formal free release.
+
+Stage 9.1 follow-up: ROI panel scrollable to avoid clipping on laptop displays; named toolbars allow deterministic workspace state restoration. Quick toolbar can be hidden from workspace menu. Physical 720p Windows validation remains pending.

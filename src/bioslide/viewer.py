@@ -1296,6 +1296,7 @@ class MainWindow(QMainWindow):
         self.recovery_timer.start()
         self.shortcut_actions={}
         bar=QToolBar("切片浏览")
+        bar.setObjectName("bioslide_browse")
         bar.setMovable(False)
         self.addToolBar(bar)
         for title,callback in (("打开",self.open_dialog),("打开文件夹",self.open_folder),("合成演示",self.demo),
@@ -1327,6 +1328,7 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.zoom_box)
         self.addToolBarBreak()
         magbar=QToolBar("倍率控制",self)
+        magbar.setObjectName("bioslide_magnification")
         magbar.setMovable(False)
         self.addToolBar(magbar)
         magbar.addWidget(QLabel("等效倍率 "))
@@ -1393,7 +1395,11 @@ class MainWindow(QMainWindow):
         self.canvas.measurements_changed.connect(self.save_measurements)
         self.canvas.roi_notice.connect(lambda msg:self.roi_panel.archive_note.setText(msg))
         rdock=QDockWidget("ROI 裁剪",self)
-        rdock.setWidget(self.roi_panel)
+        # Keep long controls reachable on a 720p laptop without forcing window height.
+        self.roi_scroll=QScrollArea()
+        self.roi_scroll.setWidgetResizable(True)
+        self.roi_scroll.setWidget(self.roi_panel)
+        rdock.setWidget(self.roi_scroll)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,rdock)
         self.tabifyDockWidget(fdock,rdock)
         fdock.raise_()
@@ -1409,7 +1415,6 @@ class MainWindow(QMainWindow):
         self._fluorescence_dock=fdock
         self._brightfield_dock=bdock
         self._compact_state=None
-        self._normal_layout=self.saveState()
         self.canvas.changed.connect(self.update_status)
         self.canvas.error.connect(lambda msg:self.statusBar().showMessage(msg))
         self.canvas.error.connect(lambda msg:self.roi_panel.archive_note.setText(msg) if self.canvas.roi_mode!='pan' else None)
@@ -1439,6 +1444,7 @@ class MainWindow(QMainWindow):
                                ("导出ROI",self.export_roi),
                                ("调色",self.show_color_panel)):
             action=quick.addAction(title);action.triggered.connect(callback)
+        view_menu.addAction(quick.toggleViewAction())
         self._normal_layout=self.saveState()
         project_menu=self.menuBar().addMenu("科研项目")
         for title,callback in (("保存项目为…",self.save_project_file),
@@ -1520,6 +1526,7 @@ class MainWindow(QMainWindow):
         self.roi_panel.mode.setCurrentIndex(self.roi_panel.mode.findData(mode))
         if mode!="pan":
             self._roi_dock.show();self._roi_dock.raise_()
+            self.roi_scroll.ensureWidgetVisible(self.roi_panel.mode)
         self.canvas.setFocus()
 
     def show_color_panel(self):
