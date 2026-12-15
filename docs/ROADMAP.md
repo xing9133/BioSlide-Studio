@@ -35,3 +35,5 @@
 优先 1–5：尤其 VSI/XLEF 和科研截图流程。高级自动定量、特殊格式及发布延后，避免与 BioImage-Quant-Pro、BioImage-Adaptive-Lab 重复开发。公开 CI 使用标准 CPU runner，网络样本测试可手动触发并限制体积、时间及并发。
 
 2026-12-15 用户确认：跨切片导出为可选辅助，按每张切片已手工选择的ROI独立提取。Stage 7只对接 image-layout，取消其他组图/机制图项目联动。
+
+Stage 7 接口范围见 [IMAGE-LAYOUT-BRIDGE.md](IMAGE-LAYOUT-BRIDGE.md)。

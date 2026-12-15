@@ -16,6 +16,7 @@ class Point:
     def y(self):return 50.
 
 def test_independent_regions_and_styles(tmp_path):
+    pytest.importorskip('zarr')
     jobs=[]
     for i,(cx,cy) in enumerate(((32,40),(80,64))):
         path=tmp_path/f"s{i}.tif"
