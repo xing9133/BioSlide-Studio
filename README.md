@@ -29,4 +29,10 @@ VSI、Leica等格式额外安装 bioformats 依赖，并自行准备 Java 17 和
 
 未发表图像及患者资料请留在本机。公开仓库不代表自动获得第三方素材或软件分发授权。
 
-V0.8.4新增按需显示ROI参数与本切片实验组复用；切换切片时新组别清空，避免误标。新回归待核实。
+V0.8.4新增按需显示ROI参数与本切片实验组复用；切换切片时新组别清空，避免误标。Stage 9.5 基础回归和三工作站综合测试已通过（e798082）；物理Windows及真实厂商切片验证仍待完成。
+
+## 中文使用手册与交付审核
+
+- [中文图文使用手册（Stage 9.6，示意图初版）](docs/USER-MANUAL-CN.md)
+- [安装环境与授权预审（Stage 9.7，尚未正式放行）](docs/INSTALL-LICENSE-REVIEW-CN.md)
+- [Stage 9.5 基础回归](https://github.com/xing9133/BioSlide-Studio/actions/runs/49512848928) · [三工作站综合测试](https://github.com/xing9133/BioSlide-Studio/actions/runs/49512848935)
