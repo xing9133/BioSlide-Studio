@@ -1412,7 +1412,7 @@ class FluorescencePanel(QWidget):
         self.layout.addWidget(self.compare)
         self.lock=QCheckBox("锁定当前调色参数")
         self.lock.setToolTip("防止误调；解锁后可继续编辑，不改变原始数据")
-        self.lock.toggled.connect(self.update_editability)
+        self.lock.toggled.connect(self.emit_styles)
         self.layout.addWidget(self.lock)
         self.note=QLabel("颜色仅用于显示；默认使用原始数据类型范围。")
         self.note.setWordWrap(True)
@@ -1539,7 +1539,17 @@ class FluorescencePanel(QWidget):
     def update_editability(self,*args):
         locked=self.lock.isChecked() or self.compare.isChecked()
         if locked:
-            self._preview_timer.stop()
+            # A just-moved slider may still be waiting for the coalescing timer.
+            # Commit its validated values before freezing or showing comparison.
+            if self._preview_timer.isActive():
+                self._preview_timer.stop()
+                i=self.window_channel.currentIndex()
+                if 0<=i<len(self.styles):
+                    try:
+                        s=replace(self.styles[i],low=float(self.low.text()),high=float(self.high.text()),gamma=float(self.gamma.text()))
+                        self.styles=tuple(s if j==i else v for j,v in enumerate(self.styles))
+                    except (ValueError,OverflowError):
+                        self.sample_note.setText("无效待应用窗口；保留最近有效参数。")
             self.auto_pending=False
         for widget in (self.row_widget,self.show_all,self.hide_all,self.low,self.high,self.gamma,self.apply_button,self.histogram,self.auto_button,self.reset_window_button,self.reset,*self.window_sliders.values()):
             widget.setEnabled(not locked)
@@ -3987,6 +3997,7 @@ class MainWindow(QMainWindow):
         if self.fluorescence_panel.compare.isChecked():
             QMessageBox.warning(self,"请结束对比预览","取消默认窗口对比后再导出，避免把临时预览误作正式展示图。")
             return False
+        self.settle_display_preview()
         c=self.canvas
         if c.reader is None or not self._roi_archive_valid or not c.history_reviewed:
             QMessageBox.warning(self,"不能导出","请先核对历史标注及归档冲突")
@@ -4222,7 +4233,16 @@ class MainWindow(QMainWindow):
         self.export_aliases[key]=aliases
         self.fluorescence_panel.set_aliases(aliases)
 
+    def settle_display_preview(self):
+        # Do not let a pending preview become a stale export or saved view.
+        if self.canvas.reader is None:return
+        p=self.fluorescence_panel
+        if p._preview_timer.isActive():p.apply_slider_window()
+        b=self.brightfield_panel
+        if b._preview_timer.isActive():b.apply()
+
     def current_recipe(self):
+        self.settle_display_preview()
         r=self.canvas.reader
         if r is None:
             return None
@@ -4822,6 +4842,10 @@ class MainWindow(QMainWindow):
         self.recovery_timer.stop()
         self.autosave_project(closing=True)
         self.save_active_view()
+        self.fluorescence_panel._preview_timer.stop()
+        self.fluorescence_panel.auto_pending=False
+        self.brightfield_panel._preview_timer.stop()
+        self._slide_list_timer.stop()
         self._restoring_rois=True
         self.canvas.shutdown()
         self.sync_magnification(force=True)
