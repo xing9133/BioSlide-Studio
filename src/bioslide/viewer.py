@@ -737,6 +737,8 @@ class SlideCanvas(QWidget):
         return True
 
     def nudge_roi(self,dx,dy):
+        if len(self.selected_uids)>1:
+            self.error.emit("请只选择一个ROI进行位置微调。");return
         i=self.selected_roi
         if self.reader is None or not 0<=i<len(self.rois):return
         self.commit_roi_move(i,self.translated_roi(self.rois[i],dx,dy))
@@ -752,6 +754,8 @@ class SlideCanvas(QWidget):
         if self.commit_roi_move(i,original,record=False):self._move_history.pop()
 
     def arm_roi_copy(self):
+        if len(self.selected_uids)>1:
+            self.error.emit("请只选择一个ROI复制尺寸。");return
         i=self.selected_roi
         if self.reader is None or not 0<=i<len(self.rois):return
         if self.rois[i].legacy_source:
@@ -1932,6 +1936,9 @@ class ROIPanel(QWidget):
 
     def sync_list_selection(self):
         self.canvas.selected_uids={self.canvas.rois[i].uid for i in (self.items.row(item) for item in self.items.selectedItems()) if 0<=i<len(self.canvas.rois)}
+        if not self.canvas.selected_uids:self.select_roi(-1)
+        elif not 0<=self.canvas.selected_roi<len(self.canvas.rois) or self.canvas.rois[self.canvas.selected_roi].uid not in self.canvas.selected_uids:
+            self.select_roi(self.canvas.selected_indices()[0])
         self.multi_note.setText(f"已选 {len(self.canvas.selected_uids)} 个ROI · Ctrl多选 / Shift连续选择")
         self.canvas.update()
 
@@ -1977,15 +1984,17 @@ class ROIPanel(QWidget):
             if QMessageBox.question(self,"批量删除",f"确定删除 {len(indices)} 个未导出ROI？") == QMessageBox.StandardButton.Yes:
                 self.canvas.batch_delete_rois(indices)
             return
-        i=self.items.currentRow()
-        if not 0<=i<len(self.canvas.rois):
-            return
+        if not indices:return
+        i=indices[0]
+        if not 0<=i<len(self.canvas.rois):return
+        if self.canvas.rois[i].export_count:
+            QMessageBox.warning(self,"已导出ROI","已导出ROI保留原位置及来源记录，不允许删除。");return
         if self.canvas.rois[i].legacy_source:
             if QMessageBox.question(self,"删除历史保护区","删除后此区域不再参与防重复，确定删除？")!=QMessageBox.StandardButton.Yes:
                 return
             self.canvas.history_reviewed=False
             self.history_note.setText("历史保护区已修改；请重新确认历史状态")
-        self.canvas.delete_roi(i)
+        if self.canvas.move_guard():self.canvas.delete_roi(i)
 
     def focus_preview(self,index):
         if 0<=index<len(self.canvas.history_preview):
@@ -2007,10 +2016,13 @@ class ROIPanel(QWidget):
     def edit_selected(self):
         if len(self.canvas.selected_indices())>1:
             self.batch_edit_selected();return
-        index=self.items.currentRow()
-        if not 0<=index<len(self.canvas.rois):
-            return
+        indices=self.canvas.selected_indices()
+        if not indices:return
+        index=indices[0]
+        if not 0<=index<len(self.canvas.rois):return
         r=self.canvas.rois[index]
+        if r.legacy_source or r.export_count:
+            QMessageBox.warning(self,"标注锁定","历史保护区及已导出ROI不能修改标注。");return
         dialog=QDialog(self)
         dialog.setWindowTitle("ROI实验组标注")
         form=QFormLayout(dialog)
@@ -2022,7 +2034,7 @@ class ROIPanel(QWidget):
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
-        if dialog.exec()==QDialog.DialogCode.Accepted:
+        if dialog.exec()==QDialog.DialogCode.Accepted and self.canvas.move_guard():
             self.canvas.edit_roi(index,group.text(),label.text(),note.text())
 
     def select_roi(self,index):
@@ -3706,7 +3718,8 @@ class MainWindow(QMainWindow):
         return True
 
     def export_roi(self):
-        indices=self.canvas.selected_indices() or [self.canvas.selected_roi]
+        indices=self.canvas.selected_indices()
+        if len(indices)<=1:indices=[self.canvas.selected_roi]
         self.export_rois(indices,batch=len(indices)>1)
 
     def export_rois(self,indices,*,batch):
