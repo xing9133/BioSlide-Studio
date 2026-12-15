@@ -12,6 +12,7 @@ from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPolygonF, QPen, QK
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
     QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox, QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QColorDialog)
 from .cache import TileCache
+from . import project_archive as project
 from .roi import ROI, fixed_roi, dragged_roi, fits, physical_size, overlaps
 from .roi_archive import archive_key, encode_archive, decode_archive, group_color
 from .legacy_annotations import candidates, read_caseviewer, merge_reviewed
@@ -1160,6 +1161,9 @@ class MainWindow(QMainWindow):
         self.states={}
         self.file_paths=set()
         self.display_states={}
+        self.project_snapshots={}
+        self.project_pending={}
+        self.project_relinked=set()
         self._restoring_rois=False
         self._roi_archive_valid=True
         self.batch_pending={}
@@ -1279,6 +1283,12 @@ class MainWindow(QMainWindow):
         prefs=menu.addAction("快捷键与鼠标")
         prefs.triggered.connect(self.edit_preferences)
         self.load_preferences()
+        project_menu=self.menuBar().addMenu("科研项目")
+        for title,callback in (("保存项目为…",self.save_project_file),
+                               ("打开项目（合并清单）…",self.open_project_file),
+                               ("重新关联项目切片…",self.relink_project_file)):
+            action=project_menu.addAction(title)
+            action.triggered.connect(callback)
         history_menu=self.menuBar().addMenu("标注交换")
         for title,callback in (("导入历史XML / GeoJSON",self.import_history),
                                ("导出GeoJSON（第三方交换）",self.save_geojson),
@@ -1295,6 +1305,131 @@ class MainWindow(QMainWindow):
                                ("同步至列表内切片",self.sync_batch),("清除待同步任务",self.clear_batch)):
             action=color_menu.addAction(title)
             action.triggered.connect(callback)
+
+    def project_entries(self):
+        self.save_active_view()
+        # Include pending/missing sources even if not on the currently accessible list.
+        records=[]
+        for key in self.settings.allKeys():
+            if key.startswith("roi_annotations/"):
+                try:
+                    records.append(json.loads(self.settings.value(key)))
+                except (ValueError,TypeError):
+                    # Unparseable archive cannot be safely assigned to any source.
+                    raise ValueError("本机存在无法读取的ROI归档；请先备份并核对本机设置")
+        entries=[]
+        for path in sorted(self.file_paths|set(self.project_pending)):
+            if path in self.project_pending:
+                entries.append(self.project_pending[path])
+                continue
+            if path==self.active_path and not self._roi_archive_valid:
+                raise ValueError("当前切片归档存在冲突，不能保存为已核对项目")
+            if path in self.project_snapshots:
+                entries.append(self.project_snapshots[path])
+            elif Path(path).is_file():
+                entries.append(project.local_entry(path,records))
+            else:
+                entries.append(project.placeholder(path))
+        return entries
+
+    def save_project_file(self):
+        try:
+            entries=self.project_entries()
+            if not entries:
+                raise ValueError("请先添加切片")
+            path,_=QFileDialog.getSaveFileName(self,"保存科研项目（不含原始图像）","","BioSlide 项目 (*.bioslide)")
+            if not path:
+                return
+            if not path.lower().endswith(".bioslide"):
+                path+=".bioslide"
+            project.save_project(path,entries)
+            unknown=sum(e["archive"] is None for e in entries)
+            QMessageBox.information(self,"项目已保存",f"{len(entries)} 张切片记录；{unknown} 张未归档（历史未知），不含原始图像。")
+        except Exception as exc:
+            QMessageBox.warning(self,"项目未保存",str(exc))
+
+    def import_project_entries(self,entries):
+        # Merge list only; apply records when a source reader is open and validated.
+        incoming={e["path"]:e for e in entries}
+        if set(incoming)&set(self.project_pending):
+            raise ValueError("已有待恢复的同路径项目记录；请先核对或保存，不自动覆盖")
+        if self.active_path in incoming:
+            self.demo() # safely save/close active real reader before pending restoration
+        self.project_pending.update(incoming)
+        self.add_paths([p for p in incoming if Path(p).is_file()])
+        missing=sum(not Path(p).is_file() for p in incoming)
+        return missing
+
+    def open_project_file(self):
+        path,_=QFileDialog.getOpenFileName(self,"打开科研项目","","BioSlide 项目 (*.bioslide)")
+        if not path:
+            return
+        try:
+            entries=project.load_project(path)
+            if QMessageBox.question(self,"合并项目清单",
+                f"载入 {len(entries)} 张切片记录。不会覆盖已有ROI；逐张打开时恢复并核对历史。缺失文件需重新关联。是否继续？")!=QMessageBox.StandardButton.Yes:
+                return
+            missing=self.import_project_entries(entries)
+            self.statusBar().showMessage(f"项目清单已载入；{missing} 张路径缺失。双击切片逐一恢复。",10000)
+        except Exception as exc:
+            QMessageBox.warning(self,"项目打开失败",str(exc))
+
+    def relink_project_entry(self,old,new):
+        if old not in self.project_pending:
+            raise ValueError("没有待恢复项目记录")
+        new=str(Path(new).resolve())
+        entry=self.project_pending[old]
+        if not Path(new).is_file() or select_backend(new)!=select_backend(entry["path"]):
+            raise ValueError("目标文件不存在或格式不一致")
+        if new!=old and (new in self.project_pending or new in self.file_paths):
+            raise ValueError("目标已在切片列表中；不自动合并不同记录")
+        if entry["archive"] is not None and Path(new).stat().st_size!=entry["archive"]["source"]["size"]:
+            raise ValueError("目标文件大小与项目记录不一致")
+        self.project_pending.pop(old)
+        self.project_pending[new]=entry
+        self.project_relinked.discard(old)
+        self.project_relinked.add(new)
+        self.add_paths([new])
+
+    def relink_project_file(self):
+        paths=sorted(self.project_pending)
+        if not paths:
+            self.statusBar().showMessage("没有待恢复项目记录",4000)
+            return
+        old,ok=QInputDialog.getItem(self,"重新关联","选择待恢复记录",paths,0,False)
+        if not ok:
+            return
+        new,_=QFileDialog.getOpenFileName(self,"选择同一张原始切片",str(Path(old).parent))
+        if not new:
+            return
+        if QMessageBox.question(self,"确认原始切片身份",
+             "请确认目标是同一张扫描片（包括配套文件）。尺寸等元数据不证明图像内容相同；恢复后必须核对历史位置。")!=QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.relink_project_entry(old,new)
+            self.statusBar().showMessage("关联已建立；请双击目标切片恢复并核对",6000)
+        except Exception as exc:
+            QMessageBox.warning(self,"关联失败",str(exc))
+
+    def restore_project_entry(self,path,reader):
+        entry=self.project_pending.get(path)
+        if entry is None or not self._roi_archive_valid:
+            return
+        try:
+            rows,view,recipe=project.restore_entry(entry,path,reader,self.canvas.rois,relinked=path in self.project_relinked)
+            self.canvas.rois=rows
+            self.states.pop(path,None)
+            if view is not None:
+                x,y,zoom,angle,channels,fx,fy=decode_view(path,reader,view,self.canvas.devicePixelRatioF())
+                self.states[path]=(QPointF(x,y),zoom,angle,channels,fx,fy)
+            self.display_states[path]=recipe
+            self.batch_pending.pop(path,None)
+            self.project_pending.pop(path)
+            self.project_relinked.discard(path)
+            self.roi_panel.archive_note.setText(f"项目恢复 {len(rows)} 个ROI；仍需核对历史状态")
+        except Exception as exc:
+            self._roi_archive_valid=False
+            self.roi_panel.archive_note.setText("项目恢复冲突；原记录保留，禁止覆盖："+str(exc))
 
     def ssi_client(self):
         from .ssi import SSIClient
@@ -1857,6 +1992,11 @@ class MainWindow(QMainWindow):
         self.states[self.active_path]=state
         self.display_states[self.active_path]=self.current_recipe()
         self.save_roi_annotations()
+        if self._roi_archive_valid and self.active_path not in self.project_pending:
+            try:
+                self.project_snapshots[self.active_path]=project.capture(self.active_path,self.canvas.reader,self.canvas.rois,state,self.canvas.devicePixelRatioF(),self.display_states[self.active_path])
+            except (OSError,ValueError,TypeError):
+                self.statusBar().showMessage("项目快照保存失败",5000)
         if self.remember_views:
             import hashlib,json
             key=hashlib.sha256(self.active_path.encode("utf-8")).hexdigest()
@@ -1893,6 +2033,10 @@ class MainWindow(QMainWindow):
             raw=self.settings.value(archive_key(path,reader))
             if raw is not None:
                 self.canvas.rois=decode_archive(path,reader,json.loads(raw))
+            else:
+                old=project.legacy_tiff_archive(path,reader,self.settings)
+                if old is not None:
+                    self.canvas.rois=old
             self.roi_panel.archive_note.setText(f"已恢复 {len(self.canvas.rois)} 个ROI；自动保存已启用")
         except (OSError,ValueError,TypeError,KeyError) as exc:
             self._roi_archive_valid=False
@@ -1968,12 +2112,15 @@ class MainWindow(QMainWindow):
             self.canvas.set_reader(reader)
             self.canvas.allow_overlap_once=False
             self.restore_roi_annotations(path_key,reader)
+            self.restore_project_entry(path_key,reader)
             self.canvas.rois_changed.emit()
         finally:
             self._restoring_rois=False
         self.roi_panel.mode.setCurrentIndex(0)
         self.roi_panel.apply()
         self.scan_history(path_key)
+        if self._roi_archive_valid:
+            self.save_roi_annotations()
         state=self.states.get(path_key) or self.saved_view(path_key,reader)
         if state is not None:
             try:
@@ -2102,6 +2249,25 @@ class MainWindow(QMainWindow):
             if path==self.active_path:
                 return
             backend=select_backend(path)
+            pending=self.project_pending.get(path)
+            if pending is not None and pending["archive"] is not None:
+                sig=pending["archive"]["source"]
+                options={}
+                if backend=="bioformats":
+                    if not self.jar:
+                        jar,_=QFileDialog.getOpenFileName(self,"选择 Bio-Formats JAR","","JAR (*.jar)")
+                        if not jar:
+                            return
+                        self.jar=jar
+                    if any(sig.get(k) is None for k in ("series","z","t")):
+                        raise ValueError("项目缺少场景索引，不能自动恢复")
+                    options=dict(jar=self.jar,series=sig["series"],z=sig["z"],t=sig["t"])
+                elif backend=="tiled-tiff" and sig.get("series") is not None:
+                    options={"series":sig["series"]}
+                else:
+                    self.file_options.pop(path,None)
+                if options or backend=="openslide":
+                    self.file_options[path]=options
             if path in self.file_options:
                 self.attach(open_slide(path,backend=backend,**self.file_options[path]),path,path_key=path)
                 self.highlight_path(path)

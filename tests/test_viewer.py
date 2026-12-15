@@ -640,3 +640,41 @@ def test_crop_relocation_preview_only(app,tmp_path):
         assert len(w.canvas.rois)==1 and not w.relocation_pending
     finally:
         w.close()
+
+
+def test_project_multi_slide_restore(app,tmp_path):
+    from PySide6.QtCore import QSettings
+    from bioslide.roi import fixed_roi
+    from bioslide.project_archive import save_project,load_project
+    a,b=tmp_path/"a.tif",tmp_path/"b.tif"
+    for p in (a,b):
+        tifffile.imwrite(p,np.zeros((100,120),dtype=np.uint16),tile=(16,16))
+    w=MainWindow(settings=QSettings(str(tmp_path/"one.ini"),QSettings.Format.IniFormat))
+    w.show()
+    try:
+        w.add_paths([a,b])
+        w.open_path(a)
+        w.canvas.add_roi(fixed_roi(40,50,20,20,0,"pixels",w.canvas.reader.info))
+        w.canvas.edit_roi(0,"Control","CA1","历史区域")
+        w.fluorescence_panel.mode.setChecked(True)
+        w.fluorescence_panel.set_window(0,10,1000,1.2)
+        w.open_path(b)
+        w.canvas.add_roi(fixed_roi(70,50,20,20,0,"pixels",w.canvas.reader.info))
+        w.canvas.edit_roi(0,"Model","CA1","")
+        f=tmp_path/"experiment.bioslide"
+        save_project(f,w.project_entries())
+    finally:
+        w.close()
+    other=MainWindow(settings=QSettings(str(tmp_path/"two.ini"),QSettings.Format.IniFormat))
+    other.show()
+    try:
+        assert other.import_project_entries(load_project(f))==0
+        other.open_path(a)
+        assert other.canvas.rois[0].group=="Control"
+        assert other.canvas.fluorescence[0].high==1000
+        assert not other.canvas.history_reviewed
+        other.open_path(b)
+        assert other.canvas.rois[0].group=="Model"
+        assert not other.project_pending
+    finally:
+        other.close()

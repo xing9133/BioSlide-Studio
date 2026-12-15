@@ -16,6 +16,8 @@ class TiledTiffReader(SlideReader):
         try:
             if not 0<=series<len(self._tif.series):
                 raise ValueError("series out of range")
+            self.series=series
+            self._series_count=len(self._tif.series)
             s=self._tif.series[series]
             self._axes=s.axes
             if self._axes not in ("YX","CYX","YXS"):
