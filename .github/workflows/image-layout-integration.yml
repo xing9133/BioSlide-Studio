@@ -1,0 +1,36 @@
+name: image-layout integration
+on:
+  push:
+    paths:
+      - 'src/bioslide/image_layout_bridge.py'
+      - 'scripts/image_layout_*'
+      - '.github/workflows/image-layout-integration.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: xing9133/image-layout
+          ref: 06cedea5ad37ea16e5162fcf9939a4a690862aab
+          path: _layout
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install -e .
+      - run: python scripts/image_layout_fixture.py integration-figure
+      - run: npm install --no-save playwright
+      - run: npx playwright install --with-deps chromium
+      - name: Run actual matrix and main editor
+        run: |
+          python -m http.server 8765 --bind 127.0.0.1 --directory _layout > /tmp/layout-server.log 2>&1 &
+          for i in $(seq 1 20); do curl -fsS http://127.0.0.1:8765/matrix.html >/dev/null && break; sleep 1; done
+          node scripts/image_layout_browser.cjs integration-figure/figure/assay-matrix.json

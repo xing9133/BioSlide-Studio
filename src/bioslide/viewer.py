@@ -1431,6 +1431,9 @@ class MainWindow(QMainWindow):
         self.result_opacity=0.42
         action=analysis_menu.addAction("核验定量交接包…")
         action.triggered.connect(self.check_analysis_handoff)
+        figure_menu=self.menuBar().addMenu("科研组图")
+        action=figure_menu.addAction("生成 image-layout 矩阵工程…")
+        action.triggered.connect(self.export_image_layout)
         color_menu=self.menuBar().addMenu("调色方案")
         for title,callback in (("保存当前方案",self.export_recipe),("导入并应用方案",self.import_recipe),
                                ("同步至列表内切片",self.sync_batch),("清除待同步任务",self.clear_batch)):
@@ -1518,6 +1521,44 @@ class MainWindow(QMainWindow):
         if path:
             try:measure.write_csv(path,c.measurements,c.reader.info,self.source)
             except Exception as exc:QMessageBox.warning(self,"测量未导出",str(exc))
+
+    def export_image_layout(self):
+        from .image_layout_bridge import list_bundles,inspect_bundle,row_label,build_project
+        folder=QFileDialog.getExistingDirectory(self,"选择已导出的ROI或批次目录")
+        if not folder:return
+        mode,ok=QInputDialog.getItem(self,"组图类型","选择展示图类型",["免疫荧光单通道 + Merge","明场 / IHC RGB"],0,False)
+        if not ok:return
+        mode="if" if mode.startswith("免疫") else "ihc"
+        try:
+            paths=list_bundles(folder)
+            choices=[];issues=[]
+            for p in paths:
+                try:choices.append((p,inspect_bundle(p,mode)))
+                except Exception as exc:issues.append(f"{p.parent.name}: {exc}")
+            if not choices:raise ValueError("没有兼容PNG展示图。请先按对应模式导出。"+("\n"+issues[0] if issues else ""))
+            dialog=QDialog(self);dialog.setWindowTitle("image-layout · 选择展示ROI");dialog.resize(760,560)
+            layout=QVBoxLayout(dialog)
+            note=QLabel(f"可用 {len(choices)} 个ROI；不兼容 {len(issues)} 个。每行一个手选视野（不是独立生物学重复）；每工程最多12行、96格。不同切片保留自己的显示参数，请核对同批一致性。")
+            note.setWordWrap(True);layout.addWidget(note)
+            items=QListWidget();layout.addWidget(items,1)
+            for p,b in choices:
+                item=QListWidgetItem(row_label(b)+" | "+Path(b["manifest"]["source"]).name)
+                item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable);item.setCheckState(Qt.CheckState.Unchecked);items.addItem(item)
+            buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+            buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);layout.addWidget(buttons)
+            if dialog.exec()!=QDialog.DialogCode.Accepted:return
+            selected=[p for i,(p,b) in enumerate(choices) if items.item(i).checkState()==Qt.CheckState.Checked]
+            if not 1<=len(selected)<=12:raise ValueError("请选择1–12个ROI")
+            parent=QFileDialog.getExistingDirectory(self,"选择组图工程保存目录")
+            if not parent:return
+            from uuid import uuid4
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+            target=Path(parent)/("image_layout_"+uuid4().hex[:12])
+            result=self.ssi_task(lambda:build_project(selected,target,mode=mode),"正在生成原图字节及来源清单…")
+            if QMessageBox.question(self,"组图工程已生成",f"{result['images']} 张展示图。请在 image-layout 实验矩阵中打开 assay-matrix.json；保留来源清单。是否打开目录？")==QMessageBox.StandardButton.Yes:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        except Exception as exc:QMessageBox.warning(self,"组图工程未生成",str(exc))
 
     def export_multiple_slides(self):
         from .multi_slide_export import run_batch

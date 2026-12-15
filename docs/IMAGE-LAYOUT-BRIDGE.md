@@ -11,3 +11,6 @@ BioSlide 负责已手选 ROI 的高清显示图及独立原始通道导出；ima
 5. 实际验收：多组 IF/IHC PNG 图，手动映射、图片可独立选择、尺寸与通道正确、来源追溯、完整图导出。不得宣称已符合特定期刊要求，需人工预检。CPU、离线、无 EXE 打包。
 ## 当前状态
 跨切片导出已提交首版，常规自动化测试正在运行；image-layout 源码未修改，Stage 7 接收端及联动测试尚未完成。先验收基本导出，再开发最小接口；不扩展机制绘图。
+
+## 0.7.0 first implementation
+Use existing assay-matrix v1 JSON import rather than adding a new receiver. BioSlide menu 科研组图 selects prior export root (single/batch/multi-slide), explicitly selects IF or RGB and 1–12 ROI rows (max 96 cells). PNG only, identical channel aliases/order and merge membership, no automatic crop, contain mode; all display bytes embedded with hashes, 128 MiB total image budget. Separate bioslide-sources.json links matrix asset IDs to original export manifest, ROI, coordinates, settings and scale record. Image-layout original source tracking here refers to exported display PNG bytes, not microscope raw channels. Existing export manifests do not pin prior PNG hashes; digest computed at handoff. Scale drawing off initially to avoid duplicate bars, user must review. Sidecar must be retained separately; not automatically carried into resaved project. No mechanism graphics. New Python tests and pinned browser workflow submitted, not yet verified. image-layout repository unchanged. V0.6.6 foundation after optional dependency fix and earlier GUI/TIFF/Java passed.
