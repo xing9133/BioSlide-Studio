@@ -36,3 +36,7 @@ V0.8.4新增按需显示ROI参数与本切片实验组复用；切换切片时�
 - [中文图文使用手册（Stage 9.6，示意图初版）](docs/USER-MANUAL-CN.md)
 - [安装环境与授权预审（Stage 9.7，尚未正式放行）](docs/INSTALL-LICENSE-REVIEW-CN.md)
 - [Stage 9.5 基础回归](https://github.com/xing9133/BioSlide-Studio/actions/runs/49512848928) · [三工作站综合测试](https://github.com/xing9133/BioSlide-Studio/actions/runs/49512848935)
+
+### Stage 9.6.1：中文 PDF 图文说明书
+
+[真实 Qt 截图及 PDF 构建成功记录](https://github.com/xing9133/BioSlide-Studio/actions/runs/49547905993) · [PDF 与原始截图资料包（Actions artifact）](https://github.com/xing9133/BioSlide-Studio/actions/runs/49547905993/artifacts/16882328953)。22 页 PDF、20 张实际运行截图（19 张纳入 PDF），构建基线 f25d9ba。截图来自 Linux Qt offscreen 环境；荧光为合成演示图，SVS 为公开 CC0 样本。非真实 Windows 电脑验收，不代表真实荧光分割准确性或厂商双向迁移验证。Actions 产物受 GitHub 保留期限限制，可通过 Chinese illustrated PDF manual 工作流重新生成。
