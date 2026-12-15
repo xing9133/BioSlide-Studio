@@ -1494,6 +1494,10 @@ def test_histogram_mouse_drag_compare_and_lock(app):
         QTest.mouseRelease(h,Qt.MouseButton.LeftButton,pos=target)
         assert 11000<p.styles[0].low<13000
         assert p.styles[0].high==65535
+        assert "非采集饱和率" in p.clip_note.text()
+        p.set_aliases(("DAPI","IBA1"))
+        assert p.rows[1][0].text()=="IBA1" and p.window_channel.itemText(1)=="IBA1"
+        assert p.names==("DAPI","FITC")
         adjusted=p.styles
         events=[]
         p.changed.connect(events.append)
