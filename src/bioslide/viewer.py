@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal, QSettings, QStringListModel, QSize
-from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPolygonF, QPen, QKeySequence
+from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPolygonF, QPen, QKeySequence, QPixmap
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
     QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox, QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QColorDialog, QCompleter, QSlider, QStyle, QSplitter, QSizePolicy)
 from .cache import TileCache
@@ -19,7 +19,7 @@ from .legacy_annotations import candidates, read_caseviewer, merge_reviewed
 from .annotation_exchange import export_geojson, read_geojson, export_portable, read_portable, merge_portable, decode_geojson
 from dataclasses import replace
 import json
-from .roi_export import export_bundle,export_batch,channel_aliases,ExportCancelled
+from .roi_export import export_bundle,export_batch,channel_aliases,ExportCancelled,display_specs,preview_display
 from .modal_task import run_modal_task
 from .analysis_bridge import ENGINES,prepare_handoff,verify_handoff
 from . import result_registry
@@ -4057,6 +4057,21 @@ class MainWindow(QMainWindow):
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
+        preview_row=QHBoxLayout()
+        preview_roi=QComboBox()
+        for i,r in zip(indices,rois):preview_roi.addItem(f"ROI {i+1} · {r.width}×{r.height}")
+        preview_channel=QComboBox()
+        for name,*_ in display_specs(c.reader.info,c.fluorescence,c.channels):
+            preview_channel.addItem(name)
+        preview_channel.setCurrentIndex(preview_channel.count()-1)
+        preview=QPushButton("生成真实预览…")
+        preview.setToolTip("读取所选ROI并按当前导出设置渲染；不写文件、不计入导出次数")
+        preview.clicked.connect(lambda:self.preview_roi_export(dialog,rois[preview_roi.currentIndex()],
+            preview_channel.currentText(),tuple(f.text().strip() for f in fields),scale.isChecked(),labels.isChecked()))
+        preview_row.addWidget(preview_roi,1);preview_row.addWidget(preview_channel);preview_row.addWidget(preview)
+        form.insertRow(form.rowCount()-1,"显示图预览",preview_row)
+        preview.setEnabled(display.isChecked())
+        display.toggled.connect(preview.setEnabled)
         if dialog.exec()!=QDialog.DialogCode.Accepted or not (native.isChecked() or display.isChecked()):
             return
         try:
@@ -4104,6 +4119,38 @@ class MainWindow(QMainWindow):
             c.refresh()
             self.navigator.rebuild()
 
+
+    def preview_roi_export(self,parent,roi,name,aliases,scale,labels):
+        c=self.canvas
+        if c.reader is None or c.external_read:return
+        import threading
+        cancel=threading.Event()
+        c.external_read=True;c.timer.stop()
+        try:
+            c.wait_for_read()
+            reader=c.reader
+            options=dict(styles=c.fluorescence,channels=c.channels,brightfield=c.brightfield,aliases=aliases,scale=scale,labels=labels,cancel=cancel)
+            image,bar=run_modal_task(parent,lambda:preview_display(reader,roi,name,**options),"正在读取并渲染所选ROI预览；不写入文件。",cancel=cancel)
+            # Full-resolution render uses the same export routine; only the on-screen
+            # pixmap is reduced. No JPEG round-trip is represented by this preview.
+            data=np.ascontiguousarray(np.asarray(image.convert("RGB")))
+            h,w=data.shape[:2]
+            pix=QPixmap.fromImage(QImage(data.data,w,h,data.strides[0],QImage.Format.Format_RGB888).copy())
+            dialog=QDialog(parent);dialog.setWindowTitle(f"导出预览 · {name}")
+            layout=QVBoxLayout(dialog)
+            note=QLabel(f"输出 {w} × {h} px · "+(f"标尺 {bar['length_um']:g} μm" if bar else "无标尺")+" · 屏幕缩放预览，未编码/保存")
+            note.setWordWrap(True);layout.addWidget(note)
+            view=QLabel();view.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            view.setPixmap(pix.scaled(QSize(900,600),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
+            layout.addWidget(view)
+            close=QPushButton("返回导出设置");close.clicked.connect(dialog.accept);layout.addWidget(close)
+            dialog.exec()
+        except ExportCancelled:
+            self.statusBar().showMessage("预览已取消",3000)
+        except Exception as exc:
+            QMessageBox.warning(parent,"无法预览",str(exc))
+        finally:
+            c.external_read=False;c.refresh();self.navigator.rebuild()
 
     def edit_channel_aliases(self):
         c=self.canvas
@@ -4719,8 +4766,9 @@ class MainWindow(QMainWindow):
         if self.canvas.external_read:
             event.ignore()
             self.statusBar().showMessage("请先完成或取消当前读取操作",5000);return
-        self.save_workspace_preferences()
+        if self.fullscreen_action.isChecked():self.fullscreen_action.setChecked(False)
         self.return_floating_navigator()
+        self.save_workspace_preferences()
         self.recovery_timer.stop()
         self.autosave_project(closing=True)
         self.save_active_view()
