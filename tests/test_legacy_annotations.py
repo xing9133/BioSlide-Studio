@@ -7,6 +7,9 @@ from bioslide.roi_archive import encode_archive,decode_archive
 def test_caseviewer_subset(tmp_path):
     path=tmp_path/"slide.mrxs"
     path.write_bytes(b"fixture")
+    side=path.with_suffix("");side.mkdir()
+    (side/"Slidedat.ini").write_text("[fixture]",encoding="utf-8")
+    (side/"Index.dat").write_bytes(b"synthetic index")
     xml=tmp_path/"slide_Annotations.xml"
     xml.write_text('<root><destination><annotations><annotation name="用于SFTPC单染" type="Rectangle"><p x="10" y="20"/><p x="50" y="20"/><p x="50" y="60"/><p x="10" y="60"/><p x="10" y="20"/></annotation><annotation name="unsupported" type="ellipse"><p x="1" y="2"/><p x="2" y="3"/></annotation></annotations></destination></root>',encoding="utf-8")
     assert candidates(path)==(xml,)
