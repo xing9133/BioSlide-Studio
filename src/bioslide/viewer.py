@@ -3309,6 +3309,9 @@ class MainWindow(QMainWindow):
     def apply_brightfield(self,style):
         if self.canvas.reader is None:
             return
+        # A queued preview must not reapply RGB color settings after a channel switch.
+        if self.canvas.channels!=(0,1,2) or self.canvas.fluorescence is not None:
+            return
         self.canvas.set_brightfield(style)
         self.navigator.rebuild()
 
