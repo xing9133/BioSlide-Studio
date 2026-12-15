@@ -1,0 +1,50 @@
+name: Chinese illustrated PDF manual
+on:
+  push:
+    paths:
+      - 'scripts/build_manual_cn.py'
+      - 'docs/USER-MANUAL-CN.md'
+      - '.github/workflows/manual-cn.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  manual:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Qt, Chinese fonts and PDF tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libegl1 libgl1 libxkbcommon0 libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-keysyms1 libxcb-render-util0 fonts-noto-cjk libpango-1.0-0 libpangoft2-1.0-0 poppler-utils
+          python -m pip install -e ".[gui,tiled,openslide]"
+          python -m pip install "weasyprint>=66,<70" "Markdown>=3.7,<4"
+      - name: Fetch public SVS fixture
+        run: python scripts/fetch_test_samples.py svs
+      - name: Capture real application screens and generate PDF
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m py_compile scripts/build_manual_cn.py
+          python scripts/build_manual_cn.py
+      - name: Verify PDF and render representative pages
+        run: |
+          pdfinfo manual-output/BioSlide-Studio-User-Manual-CN.pdf
+          pdftotext manual-output/BioSlide-Studio-User-Manual-CN.pdf manual-output/extracted.txt
+          grep -q '科研定量' manual-output/extracted.txt
+          grep -q '跨切片' manual-output/extracted.txt
+          pdftoppm -f 1 -l 3 -r 100 -png manual-output/BioSlide-Studio-User-Manual-CN.pdf manual-output/page
+          python -c "import json; p=json.load(open('manual-output/capture-provenance.json')); assert len(p['screenshots'])>=19; print(len(p['screenshots']), 'real screenshots')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BioSlide-Studio-User-Manual-CN
+          path: |
+            manual-output/BioSlide-Studio-User-Manual-CN.pdf
+            manual-output/screenshots/*.png
+            manual-output/capture-provenance.json
+            manual-output/page-*.png
+          if-no-files-found: error
