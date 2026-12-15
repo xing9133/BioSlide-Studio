@@ -3,6 +3,7 @@ on:
   push:
     paths:
       - 'src/bioslide/image_layout_bridge.py'
+      - 'src/bioslide/overview_export.py'
       - 'scripts/image_layout_*'
       - '.github/workflows/image-layout-integration.yml'
   workflow_dispatch:
@@ -34,3 +35,4 @@ jobs:
           python -m http.server 8765 --bind 127.0.0.1 --directory _layout > /tmp/layout-server.log 2>&1 &
           for i in $(seq 1 20); do curl -fsS http://127.0.0.1:8765/matrix.html >/dev/null && break; sleep 1; done
           node scripts/image_layout_browser.cjs integration-figure/figure/assay-matrix.json
+          node scripts/image_layout_browser.cjs integration-figure/overview/assay-matrix.json

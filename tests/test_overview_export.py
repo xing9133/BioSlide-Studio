@@ -33,7 +33,8 @@ def test_overview_calibration_and_boxes(tmp_path):
 
 def test_missing_calibration_and_non_square():
     info=SlideInfo((Level(1000,800),Level(250,200,4,4)),("A",),"uint16",.25,.5)
-    assert plan_overview(info,256)==(1,250,200,4,4)
+    assert plan_overview(info,256)[:3]==(0,256,205)
+    assert plan_overview(info,256)[3:]==pytest.approx((1000/256,800/205))
     assert scale_spec(200,None) is None
     with pytest.raises(ValueError):scale_spec(200,None,20)
     with pytest.raises(ValueError):plan_overview(SlideInfo((Level(50000,50000),),("A",),"uint16"),2000)
