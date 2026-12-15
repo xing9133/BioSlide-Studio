@@ -19,7 +19,7 @@ from .legacy_annotations import candidates, read_caseviewer, merge_reviewed
 from .annotation_exchange import export_geojson, read_geojson, export_portable, read_portable, merge_portable, decode_geojson
 from dataclasses import replace
 import json
-from .roi_export import export_bundle,export_batch,channel_aliases,ExportCancelled,display_specs,preview_display
+from .roi_export import export_bundle,export_batch,channel_aliases,ExportCancelled,display_specs,preview_display,ScaleStyle,roi_name
 from .modal_task import run_modal_task
 from .analysis_bridge import ENGINES,prepare_handoff,verify_handoff
 from . import result_registry
@@ -4052,6 +4052,45 @@ class MainWindow(QMainWindow):
         form.addRow(scale)
         form.addRow(labels)
         form.addRow(big)
+        naming=QComboBox()
+        naming.addItem("默认：ROI编号＋通道编号","default")
+        naming.addItem("实验组＋切片名＋区域名称＋ROI＋通道","group-sample-label")
+        naming.addItem("切片名＋区域名称＋ROI＋通道","sample-label")
+        form.addRow("文件命名",naming)
+        name_example=QLabel()
+        name_example.setWordWrap(True)
+        def update_name_example(*args):
+            mode=naming.currentData()
+            if mode=="default":name_example.setText("示例：raw_C01.tif / display_Merge.png")
+            else:name_example.setText(roi_name(self.source,rois[0],indices[0]+1,mode)+"_display_Merge."+fmt.currentText().lower().replace("jpeg","jpg").replace("tiff","tif"))
+        naming.currentIndexChanged.connect(update_name_example)
+        fmt.currentIndexChanged.connect(update_name_example)
+        update_name_example();form.addRow(name_example)
+        custom_scale=QCheckBox("自定义比例尺样式")
+        form.addRow(custom_scale)
+        scale_box=QWidget();scale_form=QFormLayout(scale_box)
+        scale_form.setContentsMargins(0,0,0,0)
+        position=QComboBox()
+        for name,value in (("右下","bottom-right"),("左下","bottom-left"),("右上","top-right"),("左上","top-left")):position.addItem(name,value)
+        color=QComboBox();color.addItem("白色","white");color.addItem("黑色","black")
+        length=QComboBox()
+        length.addItem("自动适配",None)
+        for value in (5,10,20,25,50,100,200,250,500,1000):length.addItem(f"{value} μm",value)
+        thickness=QSlider(Qt.Orientation.Horizontal);thickness.setRange(1,12);thickness.setValue(3)
+        font=QSlider(Qt.Orientation.Horizontal);font.setRange(8,48);font.setValue(14)
+        background=QCheckBox("添加对比色背景");background.setChecked(True)
+        def labeled_slider(slider):
+            row=QHBoxLayout();row.addWidget(slider,1)
+            value=QLabel(str(slider.value()));slider.valueChanged.connect(lambda n:value.setText(str(n)))
+            row.addWidget(value);return row
+        scale_form.addRow("位置",position);scale_form.addRow("颜色",color);scale_form.addRow("长度",length)
+        scale_form.addRow("线宽 (px)",labeled_slider(thickness));scale_form.addRow("字号 (px)",labeled_slider(font))
+        scale_form.addRow(background);form.addRow(scale_box);scale_box.hide()
+        custom_scale.toggled.connect(scale_box.setVisible)
+        scale.toggled.connect(custom_scale.setEnabled)
+        def current_scale_style():
+            if not (scale.isChecked() and custom_scale.isChecked()):return None
+            return ScaleStyle(position.currentData(),color.currentData(),thickness.value(),font.value(),length.currentData(),background.isChecked())
         warning=QLabel("批次包含旋转ROI或解码RGB时，原始通道导出不可用；请选择单独的无旋转原始ROI批次。显示图最大1600万像素。自定义名称仅用于导出，不改变原始通道。")
         warning.setWordWrap(True)
         form.addRow(warning)
@@ -4078,7 +4117,7 @@ class MainWindow(QMainWindow):
         preview=QPushButton("生成真实预览…")
         preview.setToolTip("读取所选ROI并按当前导出设置渲染；不写文件、不计入导出次数")
         preview.clicked.connect(lambda:self.preview_roi_export(dialog,rois[preview_roi.currentIndex()],
-            preview_channel.currentText(),tuple(f.text().strip() for f in fields),scale.isChecked(),labels.isChecked()))
+            preview_channel.currentText(),tuple(f.text().strip() for f in fields),scale.isChecked(),labels.isChecked(),current_scale_style()))
         preview_row.addWidget(preview_roi,1);preview_row.addWidget(preview_channel);preview_row.addWidget(preview)
         form.insertRow(form.rowCount()-1,"显示图预览",preview_row)
         preview.setEnabled(display.isChecked())
@@ -4108,7 +4147,7 @@ class MainWindow(QMainWindow):
             completed[0]=done
         options=dict(source=self.source,expected_source=self._measurement_source,native=native.isChecked(),display=display.isChecked(),fmt=fmt.currentText().lower(),
              scale=scale.isChecked(),labels=labels.isChecked(),bigtiff=big.isChecked(),styles=c.fluorescence,
-             brightfield=c.brightfield,channels=c.channels,cancel=cancel,aliases=aliases)
+             brightfield=c.brightfield,channels=c.channels,cancel=cancel,aliases=aliases,scale_style=current_scale_style(),naming=naming.currentData())
         reader=c.reader
         c.external_read=True
         c.timer.stop()
@@ -4116,7 +4155,7 @@ class MainWindow(QMainWindow):
             c.wait_for_read()
             def work():
                 if batch:return export_batch(reader,rois,target,progress=progress_update,**options)
-                return export_bundle(reader,rois[0],target,**options)
+                return export_bundle(reader,rois[0],target,roi_index=indices[0]+1,**options)
             run_modal_task(self,work,"正在导出ROI；不会修改原文件。",cancel=cancel,
                            progress=lambda:f"正在导出 {completed[0]}/{len(rois)} 个ROI")
             if self.record_published_rois(rois,target):
@@ -4131,7 +4170,7 @@ class MainWindow(QMainWindow):
             self.navigator.rebuild()
 
 
-    def preview_roi_export(self,parent,roi,name,aliases,scale,labels):
+    def preview_roi_export(self,parent,roi,name,aliases,scale,labels,scale_style=None):
         c=self.canvas
         if c.reader is None or c.external_read:return
         import threading
@@ -4140,7 +4179,7 @@ class MainWindow(QMainWindow):
         try:
             c.wait_for_read()
             reader=c.reader
-            options=dict(styles=c.fluorescence,channels=c.channels,brightfield=c.brightfield,aliases=aliases,scale=scale,labels=labels,cancel=cancel)
+            options=dict(styles=c.fluorescence,channels=c.channels,brightfield=c.brightfield,aliases=aliases,scale=scale,labels=labels,cancel=cancel,scale_style=scale_style)
             image,bar=run_modal_task(parent,lambda:preview_display(reader,roi,name,**options),"正在读取并渲染所选ROI预览；不写入文件。",cancel=cancel)
             # Full-resolution render uses the same export routine; only the on-screen
             # pixmap is reduced. No JPEG round-trip is represented by this preview.
