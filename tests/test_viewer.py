@@ -1269,3 +1269,70 @@ def test_compact_slide_rail_and_independent_panel_toggles(app,tmp_path):
 def fixed_roi_for_rail(canvas):
     from bioslide.roi import fixed_roi
     return fixed_roi(32,32,16,16,0,"pixels",canvas.reader.info)
+
+
+def test_move_roi_mouse_drag_and_safety(app,tmp_path):
+    from PySide6.QtCore import QPointF, Qt, QSettings
+    from PySide6.QtTest import QTest
+    from bioslide.roi import fixed_roi, native_region
+    from dataclasses import replace
+    path=tmp_path/"move.tif"
+    tifffile.imwrite(path,np.zeros((512,512),dtype=np.uint16),tile=(32,32))
+    prefs=tmp_path/"move.ini"
+    w=MainWindow(settings=QSettings(str(prefs),QSettings.Format.IniFormat))
+    w.resize(1366,768)
+    w.show()
+    app.processEvents()
+    try:
+        w.open_path(path)
+        c=w.canvas
+        c.history_reviewed=True
+        c.add_roi(fixed_roi(120,120,64,48,0,"pixels",c.reader.info))
+        c.edit_roi(0,"Control","CA1","keep")
+        original=c.rois[0]
+        c.add_roi(fixed_roi(380,380,64,64,0,"pixels",c.reader.info))
+        w.quick_roi_mode("move")
+        c.fit()
+        drain(c)
+        pos=lambda x,y:c.screen_at(QPointF(x,y)).toPoint()
+        QTest.mousePress(c,Qt.MouseButton.LeftButton,pos=pos(120,120))
+        QTest.mouseMove(c,pos(240,220))
+        assert c.rois[0]==original
+        assert c.move_candidate(QPointF(pos(240,220)))[1]
+        QTest.mouseRelease(c,Qt.MouseButton.LeftButton,pos=pos(240,220))
+        moved=c.rois[0]
+        assert moved.uid==original.uid
+        assert (moved.width,moved.height,moved.angle,moved.group,moved.label,moved.note)==(64,48,0,"Control","CA1","keep")
+        assert abs(moved.cx-240)<=2 and abs(moved.cy-220)<=2
+        native_region(moved,c.reader.info)
+        c.begin_roi_move(c.screen_at(QPointF(moved.cx,moved.cy)))
+        c.finish_roi_move(c.screen_at(QPointF(380,380)))
+        assert c.rois[0]==moved
+        c.begin_roi_move(c.screen_at(QPointF(moved.cx,moved.cy)))
+        c.finish_roi_move(c.screen_at(QPointF(1,1)))
+        assert c.rois[0]==moved
+        c.begin_roi_move(c.screen_at(QPointF(moved.cx,moved.cy)))
+        QTest.keyClick(c,Qt.Key.Key_Escape)
+        assert c._roi_move is None and c.rois[0]==moved
+        c.mark_exported(moved.uid)
+        c.begin_roi_move(c.screen_at(QPointF(moved.cx,moved.cy)))
+        assert c._roi_move is None
+        c.rois[1]=replace(c.rois[1],legacy_source="legacy.xml")
+        c.begin_roi_move(c.screen_at(QPointF(380,380)))
+        assert c._roi_move is None
+        # Remove test-only legacy marker before closing.
+        c.rois[1]=replace(c.rois[1],legacy_source="")
+        c.rois_changed.emit()
+        assert w._roi_archive_valid
+    finally:
+        w.close()
+    other=MainWindow(settings=QSettings(str(prefs),QSettings.Format.IniFormat))
+    other.show()
+    app.processEvents()
+    try:
+        other.open_path(path)
+        assert other.canvas.rois[0].uid==moved.uid
+        assert other.canvas.rois[0].cx==moved.cx
+        assert other.canvas.rois[0].export_count==1
+    finally:
+        other.close()
