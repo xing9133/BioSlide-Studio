@@ -3,7 +3,7 @@
 状态：规划阶段。以下均为计划功能，非已实现或已验证功能。科研用途，不用于临床诊断。
 
 ## 定位
-独立、CPU 优先、离线优先的数字切片浏览与科研 ROI 提取工具。Windows 优先，后续评估 macOS/Linux。核心浏览、导出、测量功能计划免费使用。不依赖 ScieFig 或 BioImage-Quant-Pro 运行。
+独立、CPU 优先、离线优先的数字切片浏览与科研 ROI 提取工具。Windows 优先，后续评估 macOS/Linux。核心浏览、导出、测量功能计划免费使用。不依赖 image-layout、BioImage-Quant-Pro 或 BioImage-Adaptive-Lab 运行。
 
 ## 参考项目与授权
 - SliceViewer: https://github.com/Cy0109cY/SliceViewer/blob/main/README.md （README blob 32ace0c4a08a39db5ecf154b38a91e08bd245bbf，2026-12-15 核查）。公开仓库仅提供下载与说明，不含源码。只参考公开描述的功能，独立实现，不复用其程序、专有素材或授权机制。
@@ -19,7 +19,7 @@
 | 4 | 多通道显示/隐藏、通道名、灰度/伪彩色、自定义 LUT、窗口上下限、Gamma、自动拉伸、Merge；明场亮度/对比度、饱和度、色相、色温、色调、RGB、参数模板与同批同步 | 显示与原始数据隔离；同批显示参数锁定；显式选择 scene/Z/T；原始通道像素无损 |
 | 5 | 矩形/多边形 ROI、固定像素或物理尺寸、旋转选区、批量提取、比例尺、原始单通道与 Merge 导出、PNG/JPEG/TIFF/BigTIFF、分块写入；距离/面积/周长、CSV；原始坐标及处理记录 | 原生位深/坐标/校准验证；旋转重采样显式记录；未校准时仅像素单位；大图输出不整图载入 |
 | 6 | ROI 基础定量（阳性面积、MFI、细胞计数、IOD、共定位）及与 BioImage-Quant-Pro / BioImage-Adaptive-Lab 的独立标准文件接口（用户手动选定，不自动切换） | 原始通道分析、独立人工标注和对照工具比较；未验证算法不得宣称准确 |
-| 7 | 全景+局部放大、定位框、单通道/Merge矩阵、比例尺、统一尺寸及 SVG/TIFF 输出；与 image-layout/ScieFig 独立衔接 | 原图追溯、显示调整记录、比例尺和定位框一致 |
+| 7 | 全景+局部放大、定位框、单通道/Merge矩阵、比例尺、统一尺寸及 SVG/TIFF 输出；仅与 image-layout 独立衔接（不开发机制图、图形摘要或 VectorStudio Pro 联动） | 原图追溯、显示调整记录、比例尺和定位框一致 |
 | 8 | 特殊格式：TissueFAXS aqproj（明场/偏振光、各扫描、拼接）、缺少 mrxs 索引但保留 Slidedat.ini/Data*.dat 的文件夹导入、VMS/VMU/BIF/SVSlide；性能及稳定性 | 专用样本与参考软件对照；缺元数据或不完整数据不静默猜测；无法合法可靠实现时注明不支持 |
 | 9 | 真实样本全量回归、低内存 Windows 验收、中英文图文手册、可选安装包 | 物理 Windows 测试、许可证/依赖审计、明确限制；暂不提前打包 EXE |
 
@@ -33,3 +33,5 @@
 
 ## 初期优先级
 优先 1–5：尤其 VSI/XLEF 和科研截图流程。高级自动定量、特殊格式及发布延后，避免与 BioImage-Quant-Pro、BioImage-Adaptive-Lab 重复开发。公开 CI 使用标准 CPU runner，网络样本测试可手动触发并限制体积、时间及并发。
+
+2026-12-15 用户确认：跨切片导出为可选辅助，按每张切片已手工选择的ROI独立提取。Stage 7只对接 image-layout，取消其他组图/机制图项目联动。

@@ -1259,6 +1259,7 @@ class MainWindow(QMainWindow):
         self.display_states={}
         self.export_aliases={}
         self.project_snapshots={}
+        self.reviewed_export_paths=set()
         self.project_pending={}
         self.project_relinked=set()
         self._restoring_rois=False
@@ -1397,6 +1398,8 @@ class MainWindow(QMainWindow):
                                ("导出自由测量CSV…",self.export_free_measurements),
                                ("显示 / 隐藏测量",self.toggle_measurements)):
             action=measurement_menu.addAction(title);action.triggered.connect(callback)
+        action=project_menu.addAction("跨切片批量导出（可选）…")
+        action.triggered.connect(self.export_multiple_slides)
         history_menu=self.menuBar().addMenu("标注交换")
         for title,callback in (("导入历史XML / GeoJSON",self.import_history),
                                ("导出GeoJSON（第三方交换）",self.save_geojson),
@@ -1515,6 +1518,104 @@ class MainWindow(QMainWindow):
         if path:
             try:measure.write_csv(path,c.measurements,c.reader.info,self.source)
             except Exception as exc:QMessageBox.warning(self,"测量未导出",str(exc))
+
+    def export_multiple_slides(self):
+        from .multi_slide_export import run_batch
+        from .roi_archive import source_signature
+        self.save_active_view()
+        choices=[]
+        for path in sorted(self.reviewed_export_paths):
+            entry=self.project_snapshots.get(path)
+            if entry is None or path in self.project_pending:continue
+            arc=entry["archive"]
+            if not Path(path).is_file():continue
+            stat=Path(path).stat()
+            if (stat.st_size,stat.st_mtime_ns)!=(arc["source"]["size"],arc["source"]["mtime_ns"]):continue
+            for row in arc["rois"]:
+                if not row["legacy_source"]:choices.append((entry,row))
+        if not choices:
+            QMessageBox.information(self,"无待导出区域","请先逐张打开切片、核对历史标注并手动选择ROI。只纳入本次会话已核对的切片。")
+            return
+        dialog=QDialog(self);dialog.setWindowTitle("跨切片导出 · 手动选区")
+        dialog.resize(760,540)
+        layout=QVBoxLayout(dialog)
+        hint=QLabel("只提取各切片已经选好的ROI，沿用其独立调色方案。默认勾选未导出的区域；不自动选区、不统一坐标、不自动缩放。")
+        hint.setWordWrap(True);layout.addWidget(hint)
+        items=QListWidget();layout.addWidget(items,1)
+        for entry,r in choices:
+            label=f"{Path(entry['path']).name} | {r['group'] or '未分组'} | {r['label'] or r['uid'][:8]} | {r['width']}×{r['height']} | 已导出{r['export_count']}次"
+            item=QListWidgetItem(label)
+            item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked if r["export_count"] else Qt.CheckState.Checked);items.addItem(item)
+        native=QCheckBox("同时导出原始位深TIFF（含旋转或解码RGB时整批拒绝）");layout.addWidget(native)
+        scale=QCheckBox("添加比例尺（仅有物理校准）");scale.setChecked(True);layout.addWidget(scale)
+        labels=QCheckBox("添加通道标注");labels.setChecked(True);layout.addWidget(labels)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);layout.addWidget(buttons)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return
+        selected=[(e,r) for i,(e,r) in enumerate(choices) if items.item(i).checkState()==Qt.CheckState.Checked]
+        if not selected:return
+        if any(r["export_count"] for _,r in selected) and QMessageBox.question(self,"重复导出","包含已导出区域，确认再次导出？")!=QMessageBox.StandardButton.Yes:return
+        jobs={}
+        for entry,r in selected:
+            path=entry["path"]
+            sig=entry["archive"]["source"]
+            key=result_registry.index_key(sig).replace("analysis_receipts/","roi_annotations/",1)
+            job=jobs.setdefault(path,dict(entry=entry,uids=[],aliases=self.export_aliases.get(key)))
+            job["uids"].append(r["uid"])
+        # Compare JSON-normalized local archive before export; no stale snapshots.
+        def canonical(obj):return json.dumps(obj,sort_keys=True,ensure_ascii=False,allow_nan=False)
+        def archive_setting(arc):
+            return result_registry.index_key(arc["source"]).replace("analysis_receipts/","roi_annotations/",1)
+        def assert_current(arc):
+            raw=self.settings.value(archive_setting(arc))
+            if raw is None or canonical(json.loads(raw))!=canonical(arc):raise ValueError("本机ROI记录已变化："+arc["source"]["path"])
+        try:
+            for job in jobs.values():assert_current(job["entry"]["archive"])
+        except Exception as exc:QMessageBox.warning(self,"归档冲突",str(exc));return
+        parent=QFileDialog.getExistingDirectory(self,"选择跨切片导出目录")
+        if not parent:return
+        from uuid import uuid4
+        import threading
+        target=Path(parent)/("BioSlide_multi_"+uuid4().hex[:12])
+        cancel=threading.Event();done=[0,0]
+        def report(n,total):done[:]=[n,total]
+        c=self.canvas;c.external_read=True;c.timer.stop();c.wait_for_read()
+        pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix="bioslide-multi-export")
+        future=pool.submit(run_batch,list(jobs.values()),target,jar=self.jar,native=native.isChecked(),
+                           scale=scale.isChecked(),labels=labels.isChecked(),cancel=cancel,progress=report)
+        progress=QDialog(self);progress.setWindowTitle("跨切片导出")
+        form=QVBoxLayout(progress);note=QLabel("准备导出…");form.addWidget(note)
+        stop=QPushButton("取消");form.addWidget(stop)
+        def request_cancel():
+            cancel.set();stop.setEnabled(False);note.setText("取消中…")
+        stop.clicked.connect(request_cancel)
+        timer=QTimer(progress)
+        def poll():
+            if future.done():progress.accept()
+            elif not cancel.is_set():note.setText(f"已处理 {done[0]}/{len(selected)} 个ROI")
+        timer.timeout.connect(poll);timer.start(100)
+        published=False
+        try:
+            progress.exec()
+            if not future.done():cancel.set()
+            updates,summary=future.result();published=True
+            # Recheck every archive before any counter updates.
+            for row in updates:assert_current(row["before"])
+            for row in updates:
+                path=row["path"];after=row["after"]
+                self.settings.setValue(archive_setting(after),canonical(after))
+                self.project_snapshots[path]={**self.project_snapshots[path],"archive":after}
+                if path==self.active_path:
+                    c.rois=[ROI(**r) for r in after["rois"]]
+            self.settings.sync()
+            if self.settings.status()!=QSettings.Status.NoError:raise OSError("计数保存失败")
+            c.rois_changed.emit();c.update()
+            QMessageBox.information(self,"导出完成",f"{summary['slide_count']} 张切片，{summary['roi_count']} 个ROI。\n{target}")
+        except Exception as exc:
+            QMessageBox.warning(self,"输出已保存但计数需核对" if published else "批量导出未完成",str(exc)+(f"\n输出：{target}" if published else ""))
+        finally:
+            timer.stop();pool.shutdown(wait=True);c.external_read=False;c.refresh();self.navigator.rebuild()
 
     def project_entries(self):
         self.save_active_view()
@@ -2601,9 +2702,14 @@ class MainWindow(QMainWindow):
         self.states[self.active_path]=state
         self.display_states[self.active_path]=self.current_recipe()
         self.save_roi_annotations()
+        self.reviewed_export_paths.discard(self.active_path)
         if self._roi_archive_valid and self.active_path not in self.project_pending:
             try:
+                from .roi_archive import source_signature
+                if source_signature(self.active_path,self.canvas.reader)!=self._measurement_source:
+                    raise ValueError("源文件已变化")
                 self.project_snapshots[self.active_path]=project.capture(self.active_path,self.canvas.reader,self.canvas.rois,state,self.canvas.devicePixelRatioF(),self.display_states[self.active_path])
+                if self.canvas.history_reviewed:self.reviewed_export_paths.add(self.active_path)
             except (OSError,ValueError,TypeError):
                 self.statusBar().showMessage("项目快照保存失败",5000)
         if self.remember_views:
@@ -2623,6 +2729,10 @@ class MainWindow(QMainWindow):
             self.roi_panel.archive_note.setText("已有归档无法读取，未覆盖。请保留本地设置并检查。")
             return
         try:
+            from .roi_archive import source_signature
+            if source_signature(self.active_path,self.canvas.reader)!=self._measurement_source:
+                self._roi_archive_valid=False
+                raise ValueError("源文件已变化，禁止覆盖ROI归档")
             key=archive_key(self.active_path,self.canvas.reader)
             record=encode_archive(self.active_path,self.canvas.reader,self.canvas.rois)
             self.settings.setValue(key,json.dumps(record,ensure_ascii=False,allow_nan=False))
