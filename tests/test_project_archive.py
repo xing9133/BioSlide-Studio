@@ -53,3 +53,18 @@ def test_local_archive_and_duplicate(tmp_path):
         p.write_bytes(b"changed")
         with pytest.raises(ValueError):
             local_entry(p,[entry["archive"]])
+
+
+def test_legacy_single_scene_project(tmp_path):
+    from bioslide.roi_archive import encode_archive
+    p=tmp_path/"old.tif"
+    p.write_bytes(b"same")
+    with SyntheticReader(width=100,height=100) as r:
+        roi=fixed_roi(50,50,20,20,0,"pixels",r.info)
+        entry={"path":str(p.resolve()),"archive":encode_archive(p,r,[roi]),"view":None,"recipe":None}
+        r.series=0
+        r._series_count=1
+        assert restore_entry(entry,p,r,[])[0]==[roi]
+        r._series_count=2
+        with pytest.raises(ValueError):
+            restore_entry(entry,p,r,[])

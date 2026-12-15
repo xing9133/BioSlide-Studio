@@ -120,8 +120,11 @@ def check_target(entry,path,reader,*,relinked=False):
     arc=entry["archive"]
     if arc is None:
         return [],None,None
-    old=arc["source"]
+    old=dict(arc["source"])
     now=source_signature(path,reader)
+    legacy_single=(old.get("series") is None and getattr(reader,"_series_count",0)==1 and getattr(reader,"series",None)==0)
+    if legacy_single:
+        old["series"]=0
     ignored={"path","mtime_ns"} if relinked else set()
     if {k:v for k,v in old.items() if k not in ignored}!={k:v for k,v in now.items() if k not in ignored}:
         raise ValueError("项目标注与当前原图/场景/位深/校准不匹配")

@@ -1377,6 +1377,8 @@ class MainWindow(QMainWindow):
     def relink_project_entry(self,old,new):
         if old not in self.project_pending:
             raise ValueError("没有待恢复项目记录")
+        if old==self.active_path:
+            self.demo()
         new=str(Path(new).resolve())
         entry=self.project_pending[old]
         if not Path(new).is_file() or select_backend(new)!=select_backend(entry["path"]):
@@ -1386,6 +1388,11 @@ class MainWindow(QMainWindow):
         if entry["archive"] is not None and Path(new).stat().st_size!=entry["archive"]["source"]["size"]:
             raise ValueError("目标文件大小与项目记录不一致")
         self.project_pending.pop(old)
+        if new!=old:
+            self.file_paths.discard(old)
+            for i in range(self.files.count()-1,-1,-1):
+                if self.files.item(i).data(Qt.ItemDataRole.UserRole)==old:
+                    self.files.takeItem(i)
         self.project_pending[new]=entry
         self.project_relinked.discard(old)
         self.project_relinked.add(new)
@@ -1715,6 +1722,7 @@ class MainWindow(QMainWindow):
     def cancel_history_preview(self):
         self.roi_panel.show_preview([])
         self.history_issues=[]
+        self.relocation_pending=False
 
     def confirm_history_import(self):
         c=self.canvas
@@ -2119,7 +2127,7 @@ class MainWindow(QMainWindow):
         self.roi_panel.mode.setCurrentIndex(0)
         self.roi_panel.apply()
         self.scan_history(path_key)
-        if self._roi_archive_valid:
+        if self._roi_archive_valid and self.canvas.rois:
             self.save_roi_annotations()
         state=self.states.get(path_key) or self.saved_view(path_key,reader)
         if state is not None:
