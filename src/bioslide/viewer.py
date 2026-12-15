@@ -1306,6 +1306,7 @@ class MainWindow(QMainWindow):
         self.project_relinked=set()
         self._restoring_rois=False
         self._roi_archive_valid=True
+        self._roi_saved_raw=None
         self._measurement_source=None
         self.batch_pending={}
         self.settings=settings if settings is not None else QSettings('BioSlideStudio','BioSlideStudio')
@@ -1684,6 +1685,7 @@ class MainWindow(QMainWindow):
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QDesktopServices
         target=Path(parent)/("overview_"+uuid4().hex[:12])
+        if not self.export_preflight():return
         reader=c.reader
         opts=dict(source=self.active_path,expected_source=self._measurement_source,channels=c.channels,
                   styles=c.fluorescence,brightfield=c.brightfield,max_side=int(size.currentText()),
@@ -1691,7 +1693,7 @@ class MainWindow(QMainWindow):
         c.external_read=True;c.timer.stop();c.wait_for_read()
         try:
             self.ssi_task(lambda:export_overview(reader,selected,target,**opts),"正在导出全景和局部展示图…")
-            for r in selected:c.mark_exported(r.uid)
+            if not self.record_published_rois(selected,target):return
             if QMessageBox.question(self,"全景组图已保存","在image-layout打开assay-matrix.json。是否打开目录？")==QMessageBox.StandardButton.Yes:
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
         except Exception as exc:QMessageBox.warning(self,"导出未完成",str(exc))
@@ -1784,6 +1786,7 @@ class MainWindow(QMainWindow):
         def archive_setting(arc):
             return result_registry.index_key(arc["source"]).replace("analysis_receipts/","roi_annotations/",1)
         def assert_current(arc):
+            self.settings.sync()
             raw=self.settings.value(archive_setting(arc))
             if raw is None or canonical(json.loads(raw))!=canonical(arc):raise ValueError("本机ROI记录已变化："+arc["source"]["path"])
         try:
@@ -1823,6 +1826,7 @@ class MainWindow(QMainWindow):
                 self.settings.setValue(archive_setting(after),canonical(after))
                 self.project_snapshots[path]={**self.project_snapshots[path],"archive":after}
                 if path==self.active_path:
+                    self._roi_saved_raw=canonical(after)
                     c.rois=[ROI(**r) for r in after["rois"]]
             self.settings.sync()
             if self.settings.status()!=QSettings.Status.NoError:raise OSError("计数保存失败")
@@ -2535,9 +2539,7 @@ class MainWindow(QMainWindow):
         if c.reader is None or self.active_path is None or not self._roi_archive_valid:
             QMessageBox.warning(self,"不能交接","请打开真实切片并先解决归档冲突")
             return
-        if not c.history_reviewed:
-            QMessageBox.warning(self,"历史状态未核对","请先核对旧标注，避免重复使用区域")
-            return
+        if not self.export_preflight():return
         eligible=[(i,r) for i,r in enumerate(c.rois) if not r.legacy_source and r.angle==0]
         if not eligible:
             self.statusBar().showMessage("无可交接的无旋转新ROI",5000)
@@ -2566,7 +2568,7 @@ class MainWindow(QMainWindow):
         mode.addItem("原始/解码RGB8明场（未调色）","decoded-rgb8")
         form.addRow("分析输入",mode)
         from .roi_archive import archive_key
-        key=archive_key(self.active_path,c.reader)
+        key=result_registry.index_key(self._measurement_source).replace("analysis_receipts/","roi_annotations/",1)
         old=self.export_aliases.get(key,channel_aliases(c.reader.info))
         fields=[]
         for i,name in enumerate(c.reader.info.channels):
@@ -2606,16 +2608,17 @@ class MainWindow(QMainWindow):
         target=Path(parent)/(Path(self.source).stem+"_"+engine+"_"+uuid4().hex[:12])
         source=self.active_path
         input_mode=mode.currentData()
+        if not self.export_preflight():return
+        expected=self._measurement_source
         reader=c.reader
         c.external_read=True
         c.timer.stop()
         c.wait_for_read()
         try:
-            self.ssi_task(lambda:prepare_handoff(reader,selected,target,source=source,engine=engine,mode=input_mode,aliases=aliases),
+            self.ssi_task(lambda:prepare_handoff(reader,selected,target,source=source,engine=engine,mode=input_mode,aliases=aliases,expected_source=expected),
                           "正在提取分析用原始ROI；不会运行算法或修改源文件。")
             self.export_aliases[key]=aliases
-            for roi in selected:
-                c.mark_exported(roi.uid)
+            if not self.record_published_rois(selected,target):return
             result=QMessageBox.question(self,"交接包已生成",
                  f"目标：{ENGINES[engine]['name']}；{len(selected)} 个视野。\n是否启动已配置的对应工作站进行通道映射？选择否仅打开交接目录。")
             if result==QMessageBox.StandardButton.Yes:
@@ -2677,6 +2680,26 @@ class MainWindow(QMainWindow):
         if indices:
             self.export_rois(indices,batch=True)
 
+    def export_preflight(self):
+        """All current-slide output actions share source/history/archive checks."""
+        c=self.canvas
+        if c.reader is None or not self._roi_archive_valid or not c.history_reviewed:
+            QMessageBox.warning(self,"不能导出","请先核对历史标注及归档冲突")
+            return False
+        if self.active_path is not None:
+            self.save_roi_annotations()
+            if not self._roi_archive_valid:
+                QMessageBox.warning(self,"归档冲突","源文件或本机ROI归档已变化；请备份并重新核对")
+                return False
+        return True
+
+    def record_published_rois(self,rois,target):
+        for roi in rois:self.canvas.mark_exported(roi.uid)
+        if not self._roi_archive_valid:
+            QMessageBox.warning(self,"输出已保存但计数需核对",f"文件已经导出：{target}；本机ROI计数保存失败，请保留导出清单并核对。")
+            return False
+        return True
+
     def export_roi(self):
         self.export_rois([self.canvas.selected_roi],batch=False)
 
@@ -2685,9 +2708,7 @@ class MainWindow(QMainWindow):
         if c.reader is None or not indices or any(not 0<=i<len(c.rois) for i in indices):
             self.statusBar().showMessage("请先选中ROI",4000)
             return
-        if not self._roi_archive_valid:
-            QMessageBox.warning(self,"归档冲突","请先核对项目及历史标注冲突")
-            return
+        if not self.export_preflight():return
         rois=tuple(c.rois[i] for i in indices)
         if any(r.legacy_source for r in rois):
             self.statusBar().showMessage("历史保护区不能直接作为新ROI导出",6000)
@@ -2721,7 +2742,7 @@ class MainWindow(QMainWindow):
         warning.setWordWrap(True)
         form.addRow(warning)
         from .roi_archive import archive_key
-        alias_key=archive_key(self.active_path,c.reader) if self.active_path else None
+        alias_key=result_registry.index_key(self._measurement_source).replace("analysis_receipts/","roi_annotations/",1) if self.active_path else None
         previous=self.export_aliases.get(alias_key,channel_aliases(c.reader.info))
         fields=[]
         for i,name in enumerate(c.reader.info.channels):
@@ -2747,14 +2768,15 @@ class MainWindow(QMainWindow):
         stem=Path(self.source).stem or "slide"
         target=Path(parent)/(f"{stem}_ROI_batch" if batch else f"{stem}_ROI_{indices[0]+1:03d}_{rois[0].uid[:8]}")
         if target.exists():
-            QMessageBox.warning(self,"目录已存在","请选择另一目录，避免覆盖已有科研图像。")
-            return
+            from uuid import uuid4
+            target=target.with_name(target.name+"_"+uuid4().hex[:12])
+        if not self.export_preflight():return
         import threading
         cancel=threading.Event()
         completed=[0]
         def progress_update(done,total):
             completed[0]=done
-        options=dict(source=self.source,native=native.isChecked(),display=display.isChecked(),fmt=fmt.currentText().lower(),
+        options=dict(source=self.source,expected_source=self._measurement_source,native=native.isChecked(),display=display.isChecked(),fmt=fmt.currentText().lower(),
              scale=scale.isChecked(),labels=labels.isChecked(),bigtiff=big.isChecked(),styles=c.fluorescence,
              brightfield=c.brightfield,channels=c.channels,cancel=cancel,aliases=aliases)
         c.external_read=True
@@ -2790,9 +2812,8 @@ class MainWindow(QMainWindow):
             if not future.done():
                 cancel.set()
             future.result()
-            for roi in rois:
-                c.mark_exported(roi.uid)
-            QMessageBox.information(self,"导出完成",str(target))
+            if self.record_published_rois(rois,target):
+                QMessageBox.information(self,"导出完成",str(target))
         except Exception as exc:
             QMessageBox.warning(self,"导出未完成",str(exc))
         finally:
@@ -2978,10 +2999,15 @@ class MainWindow(QMainWindow):
                 raise ValueError("源文件已变化，禁止覆盖ROI归档")
             key=archive_key(self.active_path,self.canvas.reader)
             record=encode_archive(self.active_path,self.canvas.reader,self.canvas.rois)
-            self.settings.setValue(key,json.dumps(record,ensure_ascii=False,allow_nan=False))
+            self.settings.sync()
+            if self.settings.value(key)!=self._roi_saved_raw:
+                raise ValueError("ROI归档已被另一窗口或外部程序修改")
+            raw=json.dumps(record,ensure_ascii=False,allow_nan=False)
+            self.settings.setValue(key,raw)
             self.settings.sync()
             if self.settings.status()!=QSettings.Status.NoError:
                 raise OSError("local settings write failed")
+            self._roi_saved_raw=raw
             self.roi_panel.archive_note.setText(f"已自动保存 {len(self.canvas.rois)} 个ROI至本机")
         except (OSError,ValueError,TypeError) as exc:
             self._roi_archive_valid=False
@@ -2989,11 +3015,14 @@ class MainWindow(QMainWindow):
 
     def restore_roi_annotations(self,path,reader):
         self._roi_archive_valid=True
+        self._roi_saved_raw=None
         if path is None:
             self.roi_panel.archive_note.setText("演示图：ROI仅本次会话有效")
             return
         try:
+            self.settings.sync()
             raw=self.settings.value(archive_key(path,reader))
+            self._roi_saved_raw=raw
             if raw is not None:
                 self.canvas.rois=decode_archive(path,reader,json.loads(raw))
             else:

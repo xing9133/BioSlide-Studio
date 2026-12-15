@@ -935,3 +935,28 @@ def test_late_decoder_result_discarded(app):
             np.testing.assert_array_equal(c.cache.peek((r,(1,))),read_preview(c.reader,r,(1,)))
     finally:
         release.set();c.shutdown()
+
+
+def test_external_roi_archive_change_not_overwritten(app,tmp_path):
+    from PySide6.QtCore import QSettings
+    from bioslide.roi import fixed_roi
+    from bioslide.roi_archive import archive_key,encode_archive
+    import json
+    p=tmp_path/"source.tif"
+    tifffile.imwrite(p,np.zeros((100,100),dtype=np.uint16),tile=(16,16))
+    prefs=str(tmp_path/"prefs.ini")
+    w=MainWindow(settings=QSettings(prefs,QSettings.Format.IniFormat))
+    try:
+        w.open_path(p)
+        c=w.canvas
+        r=fixed_roi(50,50,20,20,0,"pixels",c.reader.info)
+        c.add_roi(r)
+        key=archive_key(p,c.reader)
+        other=QSettings(prefs,QSettings.Format.IniFormat)
+        external=json.dumps(encode_archive(p,c.reader,[]),ensure_ascii=False)
+        other.setValue(key,external);other.sync()
+        w.save_roi_annotations()
+        assert not w._roi_archive_valid
+        other.sync()
+        assert other.value(key)==external
+    finally:w.close()
