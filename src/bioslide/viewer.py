@@ -10,8 +10,9 @@ import numpy as np
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal, QSettings
 from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPolygonF, QPen, QKeySequence
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
-    QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox)
+    QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox, QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QColorDialog)
 from .cache import TileCache
+from .fluorescence import default_styles, compose, ChannelStyle
 from .reader import SyntheticReader, Region
 from .geometry import scale_bar
 from .preferences import DEFAULT_KEYS, encode_view, decode_view
@@ -39,8 +40,15 @@ def preview_rgb(pixels):
     return np.ascontiguousarray(rgb.transpose(1,2,0))
 
 
-def read_preview(reader,region,channels):
-    return preview_rgb(reader.read_region(region,channels))
+def read_preview(reader,region,channels,styles=None):
+    if styles is None:
+        return preview_rgb(reader.read_region(region,channels))
+    enabled=tuple(i for i,s in enumerate(styles) if s.enabled)
+    if not enabled:
+        return np.zeros((region.height,region.width,3),dtype=np.uint8)
+    # Read one plane at a time to bound native output and compositor memory.
+    return compose((reader.read_region(region,[i])[0] for i in enabled),
+                   tuple(styles[i] for i in enabled),region.height,region.width)
 
 
 class SlideCanvas(QWidget):
@@ -59,6 +67,7 @@ class SlideCanvas(QWidget):
         self.flip_y=False
         self.zoom=1.0  # logical screen pixels per level-zero pixel
         self.channels=(0,)
+        self.fluorescence=None
         self.level=0
         self.cache=TileCache(max_bytes=64*1024**2,max_items=256)
         self.regions=()
@@ -189,6 +198,20 @@ class SlideCanvas(QWidget):
                 not 0<=c<len(self.reader.info.channels) for c in channels):
             raise ValueError("invalid preview channel selection")
         self.channels=channels
+        self.fluorescence=None
+        self._epoch+=1
+        self._overview=None
+        self.cache.clear()
+        self.refresh()
+
+    def set_fluorescence(self,styles):
+        if self.reader is None:
+            return
+        if styles is not None:
+            styles=tuple(styles)
+            if len(styles)!=len(self.reader.info.channels) or any(not isinstance(s,ChannelStyle) for s in styles):
+                raise ValueError("invalid fluorescence display settings")
+        self.fluorescence=styles
         self._epoch+=1
         self._overview=None
         self.cache.clear()
@@ -299,7 +322,7 @@ class SlideCanvas(QWidget):
             self._executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="bioslide-decode")
         reader=self.reader
         channels=self._job[3]
-        self._future=self._executor.submit(read_preview,reader,region,channels)
+        self._future=self._executor.submit(read_preview,reader,region,channels,self.fluorescence)
 
     def paintEvent(self,event):
         p=QPainter(self)
@@ -408,7 +431,7 @@ class Navigator(QWidget):
             lv=r.info.levels[-1]
             channels=self.canvas.channels
             # No full-resolution fallback or giant decode for missing pyramids.
-            nbytes=lv.width*lv.height*len(channels)*np.dtype(r.info.dtype).itemsize
+            nbytes=lv.width*lv.height*(1 if self.canvas.fluorescence is not None else len(channels))*np.dtype(r.info.dtype).itemsize
             if max(lv.width,lv.height)<=1024 and nbytes<=8*1024**2:
                 self.note="正在读取缩略图"
                 self.canvas.request_overview(Region(len(r.info.levels)-1,0,0,lv.width,lv.height))
@@ -473,6 +496,108 @@ class Navigator(QWidget):
         self.canvas.center=QPointF((event.position().x()-rect.x())/rect.width()*lv.width,
                                     (event.position().y()-rect.y())/rect.height()*lv.height)
         self.canvas.refresh()
+
+
+class FluorescencePanel(QWidget):
+    """Explicit fluorescence display mode; original arrays never modified."""
+    changed=Signal(object)
+
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self.styles=()
+        self.rows=[]
+        self.layout=QVBoxLayout(self)
+        self.mode=QCheckBox("启用荧光 Merge 模式")
+        self.mode.toggled.connect(self.emit_styles)
+        self.layout.addWidget(self.mode)
+        self.note=QLabel("颜色仅用于显示；默认使用原始数据类型范围。")
+        self.note.setWordWrap(True)
+        self.layout.addWidget(self.note)
+        self.row_widget=QWidget()
+        self.row_layout=QVBoxLayout(self.row_widget)
+        self.layout.addWidget(self.row_widget)
+        self.reset=QPushButton("恢复默认通道颜色")
+        self.reset.clicked.connect(self.reset_colors)
+        self.layout.addWidget(self.reset)
+        self.layout.addStretch()
+        self.names=()
+        self.dtype="uint8"
+        self.setEnabled(False)
+
+    def configure(self,names,dtype,allowed=True):
+        self.mode.blockSignals(True)
+        self.mode.setChecked(False)
+        self.mode.blockSignals(False)
+        self.names=tuple(names)
+        self.dtype=dtype
+        self.styles=default_styles(self.names,dtype)
+        while self.row_layout.count():
+            item=self.row_layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        self.rows=[]
+        for i,name in enumerate(self.names):
+            row=QWidget()
+            line=QHBoxLayout(row)
+            line.setContentsMargins(0,0,0,0)
+            enabled=QCheckBox(name)
+            enabled.setChecked(self.styles[i].enabled)
+            enabled.setToolTip(name)
+            enabled.toggled.connect(lambda checked,index=i:self.set_visible(index,checked))
+            color=QPushButton()
+            color.setFixedWidth(35)
+            color.clicked.connect(lambda checked=False,index=i:self.pick_color(index))
+            solo=QPushButton("单显")
+            solo.clicked.connect(lambda checked=False,index=i:self.solo(index))
+            line.addWidget(enabled,1)
+            line.addWidget(color)
+            line.addWidget(solo)
+            self.row_layout.addWidget(row)
+            self.rows.append((enabled,color))
+            self.update_color(i)
+        self.setEnabled(bool(allowed and self.names))
+        self.note.setText("颜色仅用于显示；默认使用原始数据类型范围。" if allowed else "该文件为解码RGB/RGBA；请使用原始多通道读取后端。")
+
+    def emit_styles(self,*args):
+        self.changed.emit(self.styles if self.mode.isChecked() else None)
+
+    def update_color(self,index):
+        color="#%02x%02x%02x"%self.styles[index].color
+        self.rows[index][1].setStyleSheet("background-color: "+color+";")
+        self.rows[index][1].setToolTip(color)
+
+    def set_visible(self,index,visible):
+        from dataclasses import replace
+        self.styles=tuple(replace(s,enabled=bool(visible)) if j==index else s for j,s in enumerate(self.styles))
+        self.emit_styles()
+
+    def set_color(self,index,color):
+        from dataclasses import replace
+        self.styles=tuple(replace(s,color=tuple(color)) if j==index else s for j,s in enumerate(self.styles))
+        self.update_color(index)
+        self.emit_styles()
+
+    def pick_color(self,index):
+        c=QColorDialog.getColor(QColor(*self.styles[index].color),self,"荧光伪彩色")
+        if c.isValid():
+            self.set_color(index,(c.red(),c.green(),c.blue()))
+
+    def solo(self,index):
+        from dataclasses import replace
+        self.styles=tuple(replace(s,enabled=j==index) for j,s in enumerate(self.styles))
+        for j,(check,_) in enumerate(self.rows):
+            check.blockSignals(True)
+            check.setChecked(j==index)
+            check.blockSignals(False)
+        self.emit_styles()
+
+    def reset_colors(self):
+        from dataclasses import replace
+        defaults=default_styles(self.names,self.dtype)
+        self.styles=tuple(replace(s,color=d.color) for s,d in zip(self.styles,defaults))
+        for i in range(len(self.styles)):
+            self.update_color(i)
+        self.emit_styles()
 
 
 class MainWindow(QMainWindow):
@@ -557,6 +682,16 @@ class MainWindow(QMainWindow):
         dock.setWidget(self.details)
         dock.setMinimumWidth(200)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,dock)
+        self.fluorescence_panel=FluorescencePanel()
+        self.fluorescence_panel.changed.connect(self.apply_fluorescence)
+        scroll=QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.fluorescence_panel)
+        fdock=QDockWidget("多通道荧光",self)
+        fdock.setWidget(scroll)
+        fdock.setMinimumWidth(230)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,fdock)
+        self.splitDockWidget(dock,fdock,Qt.Orientation.Vertical)
         self.navigator=Navigator(self.canvas)
         navdock=QDockWidget("导航",self)
         navdock.setWidget(self.navigator)
@@ -739,6 +874,10 @@ class MainWindow(QMainWindow):
                 self.channel_box.setCurrentIndex(i)
                 break
         self.channel_box.blockSignals(False)
+        self.channel_box.setEnabled(True)
+        names=tuple(n.lower() for n in reader.info.channels)
+        allowed=names[:3]!=("red","green","blue") and not getattr(reader,"pixel_semantics","").startswith("decoded-rgba")
+        self.fluorescence_panel.configure(reader.info.channels,reader.info.dtype,allowed)
         self.angle_box.blockSignals(True)
         self.angle_box.setValue(self.canvas.angle)
         self.angle_box.blockSignals(False)
@@ -748,6 +887,12 @@ class MainWindow(QMainWindow):
 
     def demo(self):
         self.attach(SyntheticReader(width=4096,height=3072),"合成数据（非真实组织）")
+
+    def apply_fluorescence(self,styles):
+        if self.canvas.reader is not None:
+            self.channel_box.setEnabled(styles is None)
+            self.canvas.set_fluorescence(styles)
+            self.navigator.rebuild()
 
     def channel_changed(self,index):
         if index>=0 and self.canvas.reader is not None:

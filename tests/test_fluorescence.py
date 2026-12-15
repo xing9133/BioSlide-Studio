@@ -1,0 +1,27 @@
+import numpy as np
+import pytest
+from bioslide.fluorescence import ChannelStyle,default_styles,compose
+
+def test_merge_and_native_unchanged():
+    a=np.array([[0,32768,65535]],dtype=np.uint16)
+    b=np.array([[65535,32768,0]],dtype=np.uint16)
+    styles=(ChannelStyle(True,(255,0,0),0,65535),ChannelStyle(True,(0,255,0),0,65535))
+    result=compose(iter((a,b)),styles,1,3)
+    assert result.tolist()==[[[0,255,0],[128,128,0],[255,0,0]]]
+    assert a.tolist()==[[0,32768,65535]]
+    assert a.dtype==np.uint16
+
+def test_saturation_and_empty():
+    s=ChannelStyle(True,(255,255,255),0,1)
+    assert compose([np.ones((1,1)),np.ones((1,1))],[s,s],1,1).tolist()==[[[255,255,255]]]
+    assert not compose([],[],2,3).any()
+    with pytest.raises(ValueError):
+        compose([], [s],1,1)
+
+def test_defaults_and_validation():
+    a=default_styles(["DAPI","FITC","Cy3","Cy5"],"uint16")
+    assert a[0].color[2]==255 and a[1].color[1]==255 and a[2].color[0]==255
+    assert a[3].color==(255,0,255)
+    assert all(s.high==65535 and s.low==0 for s in a)
+    with pytest.raises(ValueError):
+        ChannelStyle(True,(255,0,0),2,1)

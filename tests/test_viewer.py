@@ -305,3 +305,36 @@ def test_real_vsi_background_gui(app):
         assert not w.canvas.grab().isNull()
     finally:
         w.close()
+
+
+def test_fluorescence_merge_panel(app):
+    from bioslide.fluorescence import compose
+    w=MainWindow()
+    w.show()
+    app.processEvents()
+    try:
+        w.attach(SyntheticReader(width=512,height=512),"synthetic multichannel")
+        c=w.canvas
+        panel=w.fluorescence_panel
+        panel.set_color(0,(255,0,0))
+        panel.set_color(1,(0,255,0))
+        panel.mode.setChecked(True)
+        drain(c)
+        assert not w.channel_box.isEnabled()
+        r=c.regions[0]
+        # Access reader only after worker completed.
+        raw=c.reader.read_region(r)
+        expected=compose(iter(raw),panel.styles,r.height,r.width)
+        np.testing.assert_array_equal(c.cache.get((r,c.channels)),expected)
+        panel.solo(1)
+        drain(c)
+        a=c.cache.get((r,c.channels))
+        assert not a[:,:,0].any() and not a[:,:,2].any()
+        panel.rows[1][0].setChecked(False)
+        drain(c)
+        assert not c.cache.get((r,c.channels)).any()
+        panel.mode.setChecked(False)
+        drain(c)
+        assert w.channel_box.isEnabled() and c.fluorescence is None
+    finally:
+        w.close()
