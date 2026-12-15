@@ -2,7 +2,7 @@
 
 科研数字切片工作站 / Research whole-slide imaging workstation
 
-**0.5.8-dev0 — desktop viewer prototype, not a validated release.**
+**0.5.9-dev0 — desktop viewer prototype, not a validated release.**
 CPU-first, offline-first, source-preserving. Research only, not clinical diagnosis.
 Stage 2.6 metadata and viewport geometry tests passed. Real VSI and SVS fixture
 jobs passed previously; real XLEF verification remains pending.
@@ -33,3 +33,5 @@ SSI GUI connection/read/copy-only write and annotation identity conflict protect
 Historical crop search: bounded CPU normalized correlation, manual candidate review only. See docs/CROP-RELOCATION.md.
 
 Multi-slide project snapshots (.bioslide): see docs/PROJECT-ARCHIVE.md. CI pending.
+
+Multi-ROI batch export, export-only channel aliases and rectangle geometry CSV submitted; see docs/STAGE5.md. CI pending.

@@ -19,7 +19,7 @@ from .legacy_annotations import candidates, read_caseviewer, merge_reviewed
 from .annotation_exchange import export_geojson, read_geojson, export_portable, read_portable, merge_portable, decode_geojson
 from dataclasses import replace
 import json
-from .roi_export import export_bundle
+from .roi_export import export_bundle,export_batch,channel_aliases
 from .display_recipe import BrightfieldStyle, adjust_rgb, make_recipe, parse_recipe
 from .fluorescence import default_styles, compose, ChannelStyle, sample_histogram
 from .reader import SyntheticReader, Region
@@ -977,6 +977,8 @@ class BrightfieldPanel(QWidget):
 class ROIPanel(QWidget):
     """Source-coordinate rectangle management and export."""
     export_requested=Signal()
+    batch_requested=Signal()
+    measure_csv_requested=Signal()
     history_import=Signal()
     history_accept=Signal()
     history_cancel=Signal()
@@ -1062,6 +1064,12 @@ class ROIPanel(QWidget):
         export=QPushButton("导出选中ROI…")
         export.clicked.connect(self.export_requested.emit)
         layout.addWidget(export)
+        batch=QPushButton("批量导出多个ROI…")
+        batch.clicked.connect(self.batch_requested.emit)
+        layout.addWidget(batch)
+        metrics=QPushButton("导出ROI尺寸 / 面积 / 周长CSV…")
+        metrics.clicked.connect(self.measure_csv_requested.emit)
+        layout.addWidget(metrics)
         self.mode.currentIndexChanged.connect(self.apply)
         for box in (self.width_box,self.height_box,self.angle_box):
             box.valueChanged.connect(self.apply)
@@ -1127,8 +1135,10 @@ class ROIPanel(QWidget):
         if self.canvas.reader is not None and 0<=index<len(self.canvas.rois):
             r=self.canvas.rois[index]
             size=physical_size(r,self.canvas.reader.info)
+            from .roi_measurements import roi_metrics
+            metrics=roi_metrics(r,self.canvas.reader.info)
             self.detail.setText((f"历史原文：{r.legacy_name}\n来源：{r.legacy_source}\n" if r.legacy_source else "")+f"组别：{r.group or '未分组'} · {r.label or '未命名'}\n已导出 {r.export_count} 次\n备注：{r.note}\n中心 ({r.cx:.2f}, {r.cy:.2f}) px\n{r.width} × {r.height} px · {r.angle:g}°"+(
-                f"\n{size[0]:.3f} × {size[1]:.3f} μm" if size else "\n无物理校准"))
+                f"\n{size[0]:.3f} × {size[1]:.3f} μm\n面积 {metrics['area_um2']:.3f} μm² · 周长 {metrics['perimeter_um']:.3f} μm" if size else "\n无物理校准")+("\n历史保护框几何（非原标注实际面积）" if r.legacy_source else ""))
         else:
             self.detail.clear()
 
@@ -1161,6 +1171,7 @@ class MainWindow(QMainWindow):
         self.states={}
         self.file_paths=set()
         self.display_states={}
+        self.export_aliases={}
         self.project_snapshots={}
         self.project_pending={}
         self.project_relinked=set()
@@ -1256,6 +1267,8 @@ class MainWindow(QMainWindow):
         self.tabifyDockWidget(fdock,bdock)
         self.roi_panel=ROIPanel(self.canvas)
         self.roi_panel.export_requested.connect(self.export_roi)
+        self.roi_panel.batch_requested.connect(self.export_multiple_rois)
+        self.roi_panel.measure_csv_requested.connect(self.export_measurements)
         self.roi_panel.history_import.connect(self.import_history)
         self.roi_panel.history_accept.connect(self.confirm_history_import)
         self.roi_panel.history_cancel.connect(self.cancel_history_preview)
@@ -1762,21 +1775,77 @@ class MainWindow(QMainWindow):
             c.history_reviewed=True
             self.roi_panel.history_note.setText("历史状态已由用户确认（本次打开有效）")
 
-    def export_roi(self):
+    def export_measurements(self):
+        from .roi_measurements import write_roi_csv
         c=self.canvas
-        i=c.selected_roi
-        if c.reader is None or not 0<=i<len(c.rois):
-            self.statusBar().showMessage("请先选中ROI",4000)
+        if c.reader is None or not c.rois:
             return
-        roi=c.rois[i]
-        if roi.legacy_source:
-            self.statusBar().showMessage("历史保护区不能直接作为新ROI导出",6000)
+        path,_=QFileDialog.getSaveFileName(self,"导出ROI几何测量","","CSV (*.csv)")
+        if path:
+            try:
+                write_roi_csv(path,c.rois,c.reader.info,source=self.source)
+                self.statusBar().showMessage("几何测量CSV已保存",5000)
+            except (OSError,ValueError) as exc:
+                QMessageBox.warning(self,"未导出",str(exc))
+
+    def export_multiple_rois(self):
+        c=self.canvas
+        if c.reader is None or not any(not r.legacy_source for r in c.rois):
+            self.statusBar().showMessage("无可导出的新ROI",4000)
             return
         dialog=QDialog(self)
-        dialog.setWindowTitle("高清ROI导出")
+        dialog.setWindowTitle("选择批量导出ROI")
+        layout=QVBoxLayout(dialog)
+        layout.addWidget(QLabel("默认勾选未导出的新ROI；历史保护区不可导出。"))
+        items=QListWidget()
+        for i,r in enumerate(c.rois):
+            if r.legacy_source:
+                continue
+            item=QListWidgetItem(f"ROI {i+1} · {r.group or '未分组'} · {r.label} · 已导出{r.export_count}次")
+            item.setData(Qt.ItemDataRole.UserRole,i)
+            item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked if r.export_count else Qt.CheckState.Checked)
+            items.addItem(item)
+        layout.addWidget(items)
+        row=QHBoxLayout()
+        for text,state in (("全选",Qt.CheckState.Checked),("全不选",Qt.CheckState.Unchecked)):
+            button=QPushButton(text)
+            button.clicked.connect(lambda checked=False,s=state:[items.item(i).setCheckState(s) for i in range(items.count())])
+            row.addWidget(button)
+        layout.addLayout(row)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:
+            return
+        indices=[items.item(i).data(Qt.ItemDataRole.UserRole) for i in range(items.count()) if items.item(i).checkState()==Qt.CheckState.Checked]
+        if indices:
+            self.export_rois(indices,batch=True)
+
+    def export_roi(self):
+        self.export_rois([self.canvas.selected_roi],batch=False)
+
+    def export_rois(self,indices,*,batch):
+        c=self.canvas
+        if c.reader is None or not indices or any(not 0<=i<len(c.rois) for i in indices):
+            self.statusBar().showMessage("请先选中ROI",4000)
+            return
+        if not self._roi_archive_valid:
+            QMessageBox.warning(self,"归档冲突","请先核对项目及历史标注冲突")
+            return
+        rois=tuple(c.rois[i] for i in indices)
+        if any(r.legacy_source for r in rois):
+            self.statusBar().showMessage("历史保护区不能直接作为新ROI导出",6000)
+            return
+        if any(r.export_count for r in rois):
+            if QMessageBox.question(self,"再次导出","所选区域包含已导出ROI。仅在确需重复导出时继续。")!=QMessageBox.StandardButton.Yes:
+                return
+        dialog=QDialog(self)
+        dialog.setWindowTitle(f"高清ROI导出 · {len(rois)} 个")
         form=QFormLayout(dialog)
         native=QCheckBox("原始位深单通道TIFF（所有通道）")
-        exact=roi.angle==0 and not getattr(c.reader,"pixel_semantics","").startswith("decoded-rgba")
+        exact=all(r.angle==0 for r in rois) and not getattr(c.reader,"pixel_semantics","").startswith("decoded-rgba")
         native.setEnabled(exact)
         native.setChecked(exact)
         display=QCheckBox("显示单通道及当前Merge/RGB")
@@ -1794,39 +1863,58 @@ class MainWindow(QMainWindow):
         form.addRow(scale)
         form.addRow(labels)
         form.addRow(big)
-        warning=QLabel("旋转ROI仅导出显式最近邻重采样显示图；不是原始像素。原始TIFF不含调色、标注或比例尺。显示图最大16百万像素。")
+        warning=QLabel("批次包含旋转ROI或解码RGB时，原始通道导出不可用；请选择单独的无旋转原始ROI批次。显示图最大1600万像素。自定义名称仅用于导出，不改变原始通道。")
         warning.setWordWrap(True)
         form.addRow(warning)
+        from .roi_archive import archive_key
+        alias_key=archive_key(self.active_path,c.reader) if self.active_path else None
+        previous=self.export_aliases.get(alias_key,channel_aliases(c.reader.info))
+        fields=[]
+        for i,name in enumerate(c.reader.info.channels):
+            box=QLineEdit(previous[i])
+            box.setMaxLength(40)
+            fields.append(box)
+            form.addRow(f"C{i+1:02d} · {name}",box)
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
         if dialog.exec()!=QDialog.DialogCode.Accepted or not (native.isChecked() or display.isChecked()):
             return
+        try:
+            aliases=channel_aliases(c.reader.info,tuple(f.text().strip() for f in fields))
+        except ValueError as exc:
+            QMessageBox.warning(self,"名称无效",str(exc))
+            return
+        self.export_aliases[alias_key]=aliases
         parent=QFileDialog.getExistingDirectory(self,"选择导出文件夹")
         if not parent:
             return
         stem=Path(self.source).stem or "slide"
-        target=Path(parent)/f"{stem}_ROI_{i+1:03d}_{roi.uid[:8]}"
+        target=Path(parent)/(f"{stem}_ROI_batch" if batch else f"{stem}_ROI_{indices[0]+1:03d}_{rois[0].uid[:8]}")
         if target.exists():
             QMessageBox.warning(self,"目录已存在","请选择另一目录，避免覆盖已有科研图像。")
             return
         import threading
         cancel=threading.Event()
-        # Serialize with current native decoder; no reader is shared concurrently.
+        completed=[0]
+        def progress_update(done,total):
+            completed[0]=done
+        options=dict(source=self.source,native=native.isChecked(),display=display.isChecked(),fmt=fmt.currentText().lower(),
+             scale=scale.isChecked(),labels=labels.isChecked(),bigtiff=big.isChecked(),styles=c.fluorescence,
+             brightfield=c.brightfield,channels=c.channels,cancel=cancel,aliases=aliases)
+        c.external_read=True
         c.timer.stop()
         c.wait_for_read()
         if c._executor is None:
             c._executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="bioslide-decode")
-        future=c._executor.submit(export_bundle,c.reader,roi,target,source=self.source,
-             native=native.isChecked(),display=display.isChecked(),fmt=fmt.currentText().lower(),
-             scale=scale.isChecked(),labels=labels.isChecked(),bigtiff=big.isChecked(),
-             styles=c.fluorescence,brightfield=c.brightfield,channels=c.channels,cancel=cancel)
+        future=(c._executor.submit(export_batch,c.reader,rois,target,progress=progress_update,**options)
+                if batch else c._executor.submit(export_bundle,c.reader,rois[0],target,**options))
         progress=QDialog(self)
         progress.setWindowTitle("正在导出ROI")
         progress.setWindowFlag(Qt.WindowType.WindowCloseButtonHint,False)
         layout=QVBoxLayout(progress)
-        note=QLabel("正在从原始切片读取；不会修改原文件。")
+        note=QLabel(f"正在导出 0/{len(rois)}；不会修改原文件。")
         layout.addWidget(note)
         stop=QPushButton("取消")
         layout.addWidget(stop)
@@ -1836,26 +1924,29 @@ class MainWindow(QMainWindow):
             note.setText("取消中；等待当前读取结束…")
         stop.clicked.connect(request_cancel)
         timer=QTimer(progress)
-        timer.timeout.connect(lambda:progress.accept() if future.done() else None)
+        def poll():
+            if future.done():
+                progress.accept()
+            elif not cancel.is_set():
+                note.setText(f"正在导出 {completed[0]}/{len(rois)}；不会修改原文件。")
+        timer.timeout.connect(poll)
         timer.start(50)
-        # Escape may dismiss the dialog; do not release reader ownership early.
-        progress.exec()
-        timer.stop()
-        if not future.done():
-            cancel.set()
-            try:
-                future.result()
-            except Exception:
-                pass
         try:
+            progress.exec()
+            if not future.done():
+                cancel.set()
             future.result()
-            c.mark_exported(roi.uid)
+            for roi in rois:
+                c.mark_exported(roi.uid)
             QMessageBox.information(self,"导出完成",str(target))
         except Exception as exc:
             QMessageBox.warning(self,"导出未完成",str(exc))
         finally:
+            timer.stop()
+            c.external_read=False
             c.refresh()
             self.navigator.rebuild()
+
 
     def current_recipe(self):
         r=self.canvas.reader

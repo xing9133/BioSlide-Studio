@@ -108,11 +108,14 @@ def annotate(a,roi,info,label,scale):
 
 def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fmt="png",
                   scale=True,labels=True,bigtiff=False,styles=None,brightfield=None,
-                  channels=(0,),cancel=None):
+                  channels=(0,),cancel=None,aliases=None):
     from PIL import Image
     dst=Path(destination)
     if dst.exists():
         raise FileExistsError(str(dst))
+    if roi.legacy_source:
+        raise ValueError('历史保护区不能作为新ROI导出')
+    aliases=channel_aliases(reader.info,aliases)
     if not fits(roi,reader.info) or not (native or display) or fmt not in ("png","jpeg","tiff"):
         raise ValueError("invalid export request")
     if native:
@@ -135,7 +138,7 @@ def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fm
                 check_cancel(cancel)
                 filename=f"raw_C{i+1:02d}.tif"
                 write_native(temp/filename,reader,roi,i,bigtiff,cancel)
-                files.append({"file":filename,"kind":"native_exact","channel":i,"name":name})
+                files.append({"file":filename,"kind":"native_exact","channel":i,"name":name,"alias":aliases[i]})
         def save_display(name,indices,ss,label,rgb=False):
             check_cancel(cancel)
             a=render_display(reader,roi,indices,ss,cancel,brightfield,rgb)
@@ -144,10 +147,10 @@ def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fm
             fn=f"display_{name}.{ext}"
             opts={"quality":95,"subsampling":0} if fmt=="jpeg" else {}
             im.save(temp/fn,format=fmt.upper(),**opts)
-            files.append({"file":fn,"kind":"display_rgb8","channels":list(indices),"scale_bar":bar})
+            files.append({"file":fn,"kind":"display_rgb8","channels":list(indices),"scale_bar":bar,"requested_label":label if labels else ""})
         if display:
             for i,s in enumerate(selected):
-                save_display(f"C{i+1:02d}",(i,),(replace(s,enabled=True),),f"C{i+1}")
+                save_display(f"C{i+1:02d}",(i,),(replace(s,enabled=True),),aliases[i])
             if styles is not None:
                 indices=tuple(i for i,s in enumerate(styles) if s.enabled)
                 save_display("Merge",indices,tuple(styles[i] for i in indices),"Merge")
@@ -162,7 +165,7 @@ def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fm
                   "pixel_semantics":getattr(reader,"pixel_semantics","native-reader"),
                   "series":getattr(reader,"series",None),"z":getattr(reader,"z",None),"t":getattr(reader,"t",None),
                   "level":0,"roi":asdict(roi),"source_corners":roi.corners(),
-                  "source_dtype":np.dtype(info.dtype).name,"channels":list(info.channels),
+                  "source_dtype":np.dtype(info.dtype).name,"channels":list(info.channels),"channel_aliases":list(aliases),
                   "pixel_size_xy_um":[info.pixel_size_x_um,info.pixel_size_y_um],
                   "output_axis_um":axis_um(info,roi.angle),
                   "resampling":"none" if roi.angle==0 else "nearest_neighbor_pixel_centers",
@@ -175,6 +178,70 @@ def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fm
             raise FileExistsError(str(dst))
         temp.rename(dst)
         return manifest
+    finally:
+        if temp.exists():
+            shutil.rmtree(temp)
+
+
+def channel_aliases(info,aliases=None):
+    """Export-only ASCII labels; original metadata and channel order are immutable."""
+    if aliases is None:
+        return tuple(f"C{i+1}" for i in range(len(info.channels)))
+    if not isinstance(aliases,(list,tuple)) or len(aliases)!=len(info.channels):
+        raise ValueError("通道标注数量不匹配")
+    import re
+    values=tuple(aliases)
+    if any(not isinstance(s,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _./()+-]{0,39}",s) for s in values):
+        raise ValueError("通道标注须为1–40个英文字母、数字或常用符号")
+    if len(set(s.casefold() for s in values))!=len(values):
+        raise ValueError("通道标注不得重复")
+    return values
+
+def export_batch(reader,rois,destination,*,progress=None,cancel=None,**options):
+    """All-or-nothing directory publication; one reader, one ROI at a time."""
+    rois=tuple(rois)
+    dst=Path(destination)
+    if dst.exists():
+        raise FileExistsError(str(dst))
+    if not 1<=len(rois)<=500 or len({r.uid for r in rois})!=len(rois):
+        raise ValueError("无效ROI批次")
+    native=options.get("native",True)
+    display=options.get("display",True)
+    if not (native or display):
+        raise ValueError("请至少选择一种导出类型")
+    channel_aliases(reader.info,options.get("aliases"))
+    for roi in rois:
+        if roi.legacy_source or not fits(roi,reader.info):
+            raise ValueError("批次包含历史保护区或越界ROI")
+        if native:
+            native_region(roi,reader.info)
+            if getattr(reader,"pixel_semantics","").startswith("decoded-rgba"):
+                raise ValueError("解码RGB不能标记为原始显微镜通道")
+        if display and roi.width*roi.height>DISPLAY_MAX_PIXELS:
+            raise ValueError("批次包含超过1600万像素的显示ROI")
+    check_cancel(cancel)
+    temp=Path(tempfile.mkdtemp(prefix=".bioslide-batch-",dir=dst.parent))
+    records=[]
+    try:
+        for i,roi in enumerate(rois,1):
+            check_cancel(cancel)
+            folder=f"ROI_{i:03d}_{roi.uid}"
+            manifest=export_bundle(reader,roi,temp/folder,cancel=cancel,**options)
+            records.append({"uid":roi.uid,"group":roi.group,"label":roi.label,
+                            "folder":folder,"manifest":folder+"/manifest.json",
+                            "file_count":len(manifest["files"])})
+            if progress is not None:
+                progress(i,len(rois))
+        check_cancel(cancel)
+        summary={"version":1,"source":str(options.get("source","")),
+                 "channel_aliases":list(channel_aliases(reader.info,options.get("aliases"))),
+                 "roi_count":len(records),"records":records}
+        (temp/"batch_manifest.json").write_text(json.dumps(summary,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf-8")
+        if dst.exists():
+            raise FileExistsError(str(dst))
+        check_cancel(cancel)
+        temp.rename(dst)
+        return summary
     finally:
         if temp.exists():
             shutil.rmtree(temp)

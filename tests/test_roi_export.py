@@ -41,3 +41,39 @@ def test_rotated_and_cancel(tmp_path):
             export_bundle(r,roi,tmp_path/"cancel",native=False,cancel=cancel)
         assert not (tmp_path/"cancel").exists()
         assert not list(tmp_path.glob(".bioslide-*"))
+
+
+def test_batch_and_aliases(tmp_path):
+    from bioslide.roi_export import export_batch
+    from dataclasses import replace
+    with SyntheticReader(width=400,height=400) as r:
+        a=replace(fixed_roi(80,80,80,80,0,"pixels",r.info),group="Control",label="肺泡")
+        b=fixed_roi(240,240,80,80,0,"pixels",r.info)
+        target=tmp_path/"batch"
+        events=[]
+        result=export_batch(r,[a,b],target,aliases=("DAPI","SFTPC"),progress=lambda x,y:events.append((x,y)))
+        assert events==[(1,2),(2,2)]
+        assert result["roi_count"]==2
+        record=result["records"][0]
+        m=json.loads((target/record["manifest"]).read_text(encoding="utf-8"))
+        assert m["channels"]==list(r.info.channels) and m["channel_aliases"]==["DAPI","SFTPC"]
+        assert m["files"][0]["alias"]=="DAPI"
+        assert next(f for f in m["files"] if f["file"]=="display_C02.png")["requested_label"]=="SFTPC"
+        np.testing.assert_array_equal(tifffile.imread(target/record["folder"]/"raw_C01.tif"),r.read_region(Region(0,40,40,80,80),[0])[0])
+        with pytest.raises(FileExistsError):
+            export_batch(r,[a,b],target)
+        with pytest.raises(ValueError):
+            export_batch(r,[a,replace(b,legacy_source="old")],tmp_path/"historical")
+        cancel=threading.Event()
+        with pytest.raises(RuntimeError):
+            export_batch(r,[a,b],tmp_path/"cancelled",cancel=cancel,progress=lambda x,y:cancel.set())
+        assert not (tmp_path/"cancelled").exists()
+        assert not list(tmp_path.glob(".bioslide-*"))
+
+def test_alias_validation(tmp_path):
+    from bioslide.roi_export import channel_aliases
+    with SyntheticReader(width=100,height=100) as r:
+        assert channel_aliases(r.info,["DAPI","CD68"])==("DAPI","CD68")
+        for invalid in (["DAPI"],["DAPI","dapi"],["","FITC"],["中文","CD68"]):
+            with pytest.raises(ValueError):
+                channel_aliases(r.info,invalid)

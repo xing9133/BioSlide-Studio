@@ -678,3 +678,20 @@ def test_project_multi_slide_restore(app,tmp_path):
         assert not other.project_pending
     finally:
         other.close()
+
+
+def test_roi_metrics_and_batch_buttons(app):
+    from bioslide.roi import fixed_roi
+    from PySide6.QtWidgets import QPushButton
+    w=MainWindow()
+    try:
+        w.demo()
+        c=w.canvas
+        c.add_roi(fixed_roi(100,100,100,50,0,"pixels",c.reader.info))
+        assert "面积 312.500" in w.roi_panel.detail.text()
+        assert "周长 75.000" in w.roi_panel.detail.text()
+        names=[b.text() for b in w.roi_panel.findChildren(QPushButton)]
+        assert any("批量导出" in n for n in names)
+        assert any("周长CSV" in n for n in names)
+    finally:
+        w.close()
