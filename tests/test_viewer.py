@@ -451,6 +451,7 @@ def test_roi_gui_fixed_and_rotated(app):
         assert raw.shape==(1,64,128) and raw.dtype==np.uint16
         c.set_angle(37)
         p.mode.setCurrentIndex(1)
+        p.allow_once.setChecked(True)
         start=QPointF(c.width()/2-25,c.height()/2-20)
         end=QPointF(c.width()/2+25,c.height()/2+20)
         QTest.mousePress(c,Qt.MouseButton.LeftButton,pos=start.toPoint())
@@ -486,3 +487,46 @@ def test_roi_state_per_file(app,tmp_path):
         assert c.rois==[roi]
     finally:
         w.close()
+
+
+def test_roi_annotation_restart_and_overlap(app,tmp_path):
+    from PySide6.QtCore import QSettings
+    from bioslide.roi import fixed_roi
+    settings=QSettings(str(tmp_path/"roi.ini"),QSettings.Format.IniFormat)
+    path=tmp_path/"tissue.tif"
+    tifffile.imwrite(path,np.zeros((200,200),dtype=np.uint16),tile=(16,16))
+    w=MainWindow(settings=settings)
+    w.show()
+    app.processEvents()
+    try:
+        w.open_path(path)
+        c=w.canvas
+        w.roi_panel.new_group.setText("Control")
+        roi=fixed_roi(60,60,40,40,0,"pixels",c.reader.info)
+        c.add_roi(roi)
+        c.edit_roi(0,"Control","CA1-01","mouse 1")
+        c.mark_exported(c.rois[0].uid)
+        uid=c.rois[0].uid
+        with pytest.raises(ValueError,match="重叠"):
+            c.add_roi(fixed_roi(65,60,40,40,0,"pixels",c.reader.info))
+        assert len(c.rois)==1
+    finally:
+        w.close()
+    other=MainWindow(settings=QSettings(str(tmp_path/"roi.ini"),QSettings.Format.IniFormat))
+    other.show()
+    app.processEvents()
+    try:
+        other.open_path(path)
+        c=other.canvas
+        assert len(c.rois)==1
+        r=c.rois[0]
+        assert (r.uid,r.group,r.label,r.note,r.export_count)==(uid,"Control","CA1-01","mouse 1",1)
+        with pytest.raises(ValueError,match="重叠"):
+            c.add_roi(fixed_roi(60,60,40,40,37,"pixels",c.reader.info))
+        other.roi_panel.allow_once.setChecked(True)
+        c.add_roi(fixed_roi(60,60,40,40,37,"pixels",c.reader.info))
+        assert len(c.rois)==2 and not c.allow_overlap_once
+        c.delete_roi(1)
+        assert len(c.rois)==1
+    finally:
+        other.close()

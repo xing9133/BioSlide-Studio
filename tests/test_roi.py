@@ -31,3 +31,32 @@ def test_rotated_bounds():
     assert not fits(fixed_roi(5,5,40,20,37,"pixels",info),info)
     with pytest.raises(ValueError):
         dragged_roi((1,1),(1,1),0,0,0)
+
+
+def test_overlap_rotated_and_touching():
+    from bioslide.roi import intersection_area,overlaps
+    info=SlideInfo((Level(1000,1000),),("A",),"uint8")
+    a=fixed_roi(100,100,40,40,0,"pixels",info)
+    b=fixed_roi(120,100,40,40,0,"pixels",info)
+    c=fixed_roi(140,100,40,40,0,"pixels",info)
+    d=fixed_roi(100,100,20,20,37,"pixels",info)
+    assert intersection_area(a,b)==pytest.approx(800)
+    assert not overlaps(a,[c])
+    assert intersection_area(a,d)==pytest.approx(400)
+    assert overlaps(a,[b,d])==[(0,.5,.5),(1,pytest.approx(.25),pytest.approx(1))]
+    assert intersection_area(a,a)==pytest.approx(1600)
+
+def test_annotation_archive_signature(tmp_path):
+    from dataclasses import replace
+    from bioslide.roi_archive import archive_key,encode_archive,decode_archive
+    path=tmp_path/"source.tif"
+    path.write_bytes(b"first")
+    with SyntheticReader(width=100,height=100) as reader:
+        r=replace(fixed_roi(50,50,20,20,0,"pixels",reader.info),group="Model",label="CA1-01")
+        record=encode_archive(path,reader,[r])
+        assert decode_archive(path,reader,record)==[r]
+        key=archive_key(path,reader)
+        path.write_bytes(b"changed size")
+        assert archive_key(path,reader)!=key
+        with pytest.raises(ValueError):
+            decode_archive(path,reader,record)

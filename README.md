@@ -2,11 +2,11 @@
 
 科研数字切片工作站 / Research whole-slide imaging workstation
 
-**0.5.1-dev0 — desktop viewer prototype, not a validated release.**
+**0.5.2-dev0 — desktop viewer prototype, not a validated release.**
 CPU-first, offline-first, source-preserving. Research only, not clinical diagnosis.
 Stage 2.6 metadata and viewport geometry tests passed. Real VSI and SVS fixture
 jobs passed previously; real XLEF verification remains pending.
-Windows/Linux GUI, rotation and multi-file CI passed. Navigator, flips, physical scale bar and percent zoom CI passed. Free equivalent magnification and wheel GUI tests passed. Custom shortcuts and local view persistence CI passed. Serial background decoding and real VSI GUI CI passed. Stage 4 fluorescence compositor/base tests passed; Java download failed and GUI result pending when inspected. Per-channel windows, gamma and histogram passed base and Linux GUI tests; Windows GUI blocked by SVS DNS failure. Java and vendor smoke passed. RGB correction and recipes submitted; base, TIFF and vendor CI passed, GUI/Java pending at initial check. Stage 5 ROI geometry/base, TIFF and Java CI passed; GUI pending at inspection. Native single-channel tiled TIFF/BigTIFF and bounded RGB display ROI export submitted; new CI pending. No installer.
+Windows/Linux GUI, rotation and multi-file CI passed. Navigator, flips, physical scale bar and percent zoom CI passed. Free equivalent magnification and wheel GUI tests passed. Custom shortcuts and local view persistence CI passed. Serial background decoding and real VSI GUI CI passed. Stage 4 fluorescence compositor/base tests passed; Java download failed and GUI result pending when inspected. Per-channel windows, gamma and histogram passed base and Linux GUI tests; Windows GUI blocked by SVS DNS failure. Java and vendor smoke passed. RGB correction and recipes submitted; base, TIFF and vendor CI passed, GUI/Java pending at initial check. Stage 5 ROI geometry/base, TIFF and Java CI passed; GUI pending at inspection. Native TIFF/BigTIFF and display ROI export CI passed. Persistent ROI group/label/notes, export count and overlap prevention submitted; new CI pending. No installer.
 
     python -m pip install -e ".[gui,tiled,openslide]"
     python -m bioslide.viewer

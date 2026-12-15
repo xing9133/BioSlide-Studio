@@ -3,7 +3,8 @@
 Angle rotates source x-axis clockwise in image coordinates (y down).
 Orientation modulo 180: geometry only, not an export pixel ordering.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from uuid import uuid4
 import math
 from .reader import Region
 
@@ -18,6 +19,11 @@ class ROI:
     width: int
     height: int
     angle: float=0.
+    group: str=""
+    label: str=""
+    note: str=""
+    uid: str=field(default_factory=lambda:uuid4().hex)
+    export_count: int=0
     def __post_init__(self):
         if any(not math.isfinite(v) for v in (self.cx,self.cy,self.angle)):
             raise ValueError("invalid ROI coordinate")
@@ -25,6 +31,13 @@ class ROI:
             raise ValueError("ROI尺寸至少为1像素")
         if not -90<=self.angle<90:
             raise ValueError("angle must be normalized")
+        for value,limit in ((self.group,80),(self.label,120),(self.note,500)):
+            if not isinstance(value,str) or len(value)>limit:
+                raise ValueError("ROI annotation too long or invalid")
+        if not isinstance(self.uid,str) or len(self.uid)!=32 or any(c not in "0123456789abcdef" for c in self.uid):
+            raise ValueError("invalid ROI identifier")
+        if type(self.export_count) is not int or self.export_count<0:
+            raise ValueError("invalid export count")
     def corners(self):
         c,s=direction(self.angle)
         return tuple((self.cx+x*c-y*s,self.cy+x*s+y*c) for x,y in
@@ -81,3 +94,46 @@ def native_region(roi,info):
 
 def extract_native(reader,roi,channels=None):
     return reader.read_region(native_region(roi,reader.info),channels)
+
+
+def intersection_area(a,b):
+    """Convex rectangle clipping in local source-pixel coordinates."""
+    def local(roi):
+        return [(x-a.cx,y-a.cy) for x,y in roi.corners()]
+    def cross(u,v):
+        return u[0]*v[1]-u[1]*v[0]
+    def sub(u,v):
+        return (u[0]-v[0],u[1]-v[1])
+    polygon=local(a)
+    clip=local(b)
+    for i,p in enumerate(clip):
+        q=clip[(i+1)%4]
+        edge=sub(q,p)
+        if not polygon:
+            return 0.
+        out=[]
+        previous=polygon[-1]
+        prev_side=cross(edge,sub(previous,p))
+        for current in polygon:
+            side=cross(edge,sub(current,p))
+            if (side>=0)!=(prev_side>=0):
+                t=prev_side/(prev_side-side)
+                out.append((previous[0]+t*(current[0]-previous[0]),
+                            previous[1]+t*(current[1]-previous[1])))
+            if side>=0:
+                out.append(current)
+            previous,prev_side=current,side
+        polygon=out
+    if len(polygon)<3:
+        return 0.
+    area=abs(sum(cross(p,polygon[(i+1)%len(polygon)]) for i,p in enumerate(polygon)))/2
+    return min(float(a.width*a.height),float(b.width*b.height),area)
+
+def overlaps(candidate,existing):
+    """Positive area only; touching edges are not duplicates."""
+    result=[]
+    for i,other in enumerate(existing):
+        area=intersection_area(candidate,other)
+        if area>1e-6:
+            result.append((i,area/(candidate.width*candidate.height),area/(other.width*other.height)))
+    return result

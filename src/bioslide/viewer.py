@@ -12,7 +12,10 @@ from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPolygonF, QPen, QK
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
     QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox, QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QColorDialog)
 from .cache import TileCache
-from .roi import ROI, fixed_roi, dragged_roi, fits, physical_size
+from .roi import ROI, fixed_roi, dragged_roi, fits, physical_size, overlaps
+from .roi_archive import archive_key, encode_archive, decode_archive, group_color
+from dataclasses import replace
+import json
 from .roi_export import export_bundle
 from .display_recipe import BrightfieldStyle, adjust_rgb, make_recipe, parse_recipe
 from .fluorescence import default_styles, compose, ChannelStyle, sample_histogram
@@ -61,6 +64,7 @@ class SlideCanvas(QWidget):
     overview_ready=Signal(object,str)
     histogram_ready=Signal(int,object,str)
     rois_changed=Signal()
+    roi_notice=Signal(str)
 
     def __init__(self,parent=None):
         super().__init__(parent)
@@ -82,6 +86,8 @@ class SlideCanvas(QWidget):
         self.message=""
         self._drag=None
         self.rois=[]
+        self.next_group=""
+        self.allow_overlap_once=False
         self.roi_mode='pan'
         self.roi_width=512.
         self.roi_height=512.
@@ -385,15 +391,40 @@ class SlideCanvas(QWidget):
         self.unsetCursor()
         self.update()
 
-    def add_roi(self,roi):
+    def add_roi(self,roi,*,allow_overlap=False):
         if self.reader is None or not fits(roi,self.reader.info):
             raise ValueError("ROI超出切片边界；请重新选择")
         if len(self.rois)>=500:
             raise ValueError("每张切片最多保存500个ROI")
+        hits=overlaps(roi,self.rois)
+        if hits:
+            i,new_ratio,old_ratio=max(hits,key=lambda h:h[1])
+            other=self.rois[i]
+            message=f"与ROI {i+1}（{other.group or '未分组'}）重叠：新框 {new_ratio:.1%}，旧框 {old_ratio:.1%}"
+            if not (allow_overlap or self.allow_overlap_once):
+                raise ValueError(message+"；已阻止重复选区。")
+            self.roi_notice.emit(message+"；已按允许重叠设置保留。")
+        if self.next_group and not roi.group:
+            roi=replace(roi,group=self.next_group)
+        self.allow_overlap_once=False
         self.rois.append(roi)
         self.selected_roi=len(self.rois)-1
         self.rois_changed.emit()
         self.update()
+
+    def edit_roi(self,index,group,label,note):
+        if 0<=index<len(self.rois):
+            self.rois[index]=replace(self.rois[index],group=group.strip(),label=label.strip(),note=note.strip())
+            self.rois_changed.emit()
+            self.update()
+
+    def mark_exported(self,uid):
+        for i,r in enumerate(self.rois):
+            if r.uid==uid:
+                self.rois[i]=replace(r,export_count=r.export_count+1)
+                self.rois_changed.emit()
+                self.update()
+                break
 
     def delete_roi(self,index):
         if 0<=index<len(self.rois):
@@ -454,9 +485,9 @@ class SlideCanvas(QWidget):
     def draw_rois(self,p):
         for i,roi in enumerate(self.rois):
             points=[self.screen_at(QPointF(x,y)) for x,y in roi.corners()]
-            p.setPen(QPen(QColor("#ffd65a" if i==self.selected_roi else "#57d4ee"),2 if i==self.selected_roi else 1))
+            p.setPen(QPen(QColor(group_color(roi.group)),3 if i==self.selected_roi else 1))
             p.drawPolygon(QPolygonF(points))
-            p.drawText(points[0]+QPointF(3,-4),f"ROI {i+1}")
+            p.drawText(points[0]+QPointF(3,-4),f"ROI {i+1} · {roi.group or '未分组'}"+(f" · {roi.label}" if roi.label else "")+(" ✓" if roi.export_count else ""))
         if self.roi_start is not None and self.roi_end is not None:
             p.setPen(QPen(QColor("#ffd65a"),1,Qt.PenStyle.DashLine))
             p.drawRect(QRectF(self.roi_start,self.roi_end).normalized())
@@ -558,6 +589,7 @@ class Navigator(QWidget):
         self.note=""
         canvas.changed.connect(self.update)
         canvas.overview_ready.connect(self.accept_overview)
+        canvas.rois_changed.connect(self.update)
 
     def rebuild(self):
         self.image=None
@@ -613,6 +645,9 @@ class Navigator(QWidget):
                     ((0,0),(c.width(),0),(c.width(),c.height()),(0,c.height()))]
             p.save()
             p.setClipRect(target)
+            for roi in c.rois:
+                p.setPen(QPen(QColor(group_color(roi.group)),1))
+                p.drawPolygon(QPolygonF([self.to_nav(QPointF(x,y)) for x,y in roi.corners()]))
             p.setPen(QPen(QColor("#ffd65a"),2))
             p.drawPolygon(QPolygonF(points))
             p.restore()
@@ -953,6 +988,18 @@ class ROIPanel(QWidget):
         self.note=QLabel("自由框选随当前视野方向；固定框按原图角度。")
         self.note.setWordWrap(True)
         layout.addWidget(self.note)
+        self.new_group=QLineEdit()
+        self.new_group.setMaxLength(80)
+        self.new_group.setPlaceholderText("如 Control / Model / Treatment")
+        self.new_group.textChanged.connect(lambda text:setattr(canvas,"next_group",text.strip()))
+        layout.addWidget(QLabel("新ROI实验组别（可留空）"))
+        layout.addWidget(self.new_group)
+        self.allow_once=QCheckBox("仅下一次允许重叠")
+        self.allow_once.toggled.connect(lambda checked:setattr(canvas,"allow_overlap_once",checked))
+        layout.addWidget(self.allow_once)
+        self.archive_note=QLabel("已打开文件的ROI自动保存至本机")
+        self.archive_note.setWordWrap(True)
+        layout.addWidget(self.archive_note)
         self.items=QListWidget()
         self.items.currentRowChanged.connect(self.select_roi)
         self.items.itemActivated.connect(lambda item:canvas.focus_roi(self.items.row(item)))
@@ -962,7 +1009,10 @@ class ROIPanel(QWidget):
         locate.clicked.connect(lambda:canvas.focus_roi(self.items.currentRow()))
         remove=QPushButton("删除")
         remove.clicked.connect(lambda:canvas.delete_roi(self.items.currentRow()))
+        edit=QPushButton("标注")
+        edit.clicked.connect(self.edit_selected)
         row.addWidget(locate)
+        row.addWidget(edit)
         row.addWidget(remove)
         layout.addLayout(row)
         self.detail=QLabel("")
@@ -984,13 +1034,32 @@ class ROIPanel(QWidget):
             box.setEnabled(fixed)
         self.canvas.configure_roi(mode,self.width_box.value(),self.height_box.value(),self.angle_box.value())
 
+    def edit_selected(self):
+        index=self.items.currentRow()
+        if not 0<=index<len(self.canvas.rois):
+            return
+        r=self.canvas.rois[index]
+        dialog=QDialog(self)
+        dialog.setWindowTitle("ROI实验组标注")
+        form=QFormLayout(dialog)
+        group,label,note=QLineEdit(r.group),QLineEdit(r.label),QLineEdit(r.note)
+        for title,widget,limit in (("组别",group,80),("名称",label,120),("备注",note,500)):
+            widget.setMaxLength(limit)
+            form.addRow(title,widget)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec()==QDialog.DialogCode.Accepted:
+            self.canvas.edit_roi(index,group.text(),label.text(),note.text())
+
     def select_roi(self,index):
         self.canvas.selected_roi=index
         self.canvas.update()
         if self.canvas.reader is not None and 0<=index<len(self.canvas.rois):
             r=self.canvas.rois[index]
             size=physical_size(r,self.canvas.reader.info)
-            self.detail.setText(f"中心 ({r.cx:.2f}, {r.cy:.2f}) px\n{r.width} × {r.height} px · {r.angle:g}°"+(
+            self.detail.setText(f"组别：{r.group or '未分组'} · {r.label or '未命名'}\n已导出 {r.export_count} 次\n备注：{r.note}\n中心 ({r.cx:.2f}, {r.cy:.2f}) px\n{r.width} × {r.height} px · {r.angle:g}°"+(
                 f"\n{size[0]:.3f} × {size[1]:.3f} μm" if size else "\n无物理校准"))
         else:
             self.detail.clear()
@@ -999,10 +1068,15 @@ class ROIPanel(QWidget):
         self.items.blockSignals(True)
         self.items.clear()
         for i,r in enumerate(self.canvas.rois):
-            self.items.addItem(f"ROI {i+1} · {r.width}×{r.height} px")
+            item=QListWidgetItem(f"ROI {i+1} · {r.group or '未分组'} · {r.label or ''} · {r.width}×{r.height}"+(" ✓" if r.export_count else ""))
+            item.setToolTip(f"组别颜色 {group_color(r.group)} · {r.uid}")
+            self.items.addItem(item)
         self.items.setCurrentRow(self.canvas.selected_roi)
         self.items.blockSignals(False)
         self.select_roi(self.canvas.selected_roi)
+        self.allow_once.blockSignals(True)
+        self.allow_once.setChecked(self.canvas.allow_overlap_once)
+        self.allow_once.blockSignals(False)
 
 
 class MainWindow(QMainWindow):
@@ -1019,7 +1093,8 @@ class MainWindow(QMainWindow):
         self.states={}
         self.file_paths=set()
         self.display_states={}
-        self.roi_states={}
+        self._restoring_rois=False
+        self._roi_archive_valid=True
         self.batch_pending={}
         self.settings=settings if settings is not None else QSettings('BioSlideStudio','BioSlideStudio')
         self.remember_views=self.settings.value('remember_views',False,type=bool)
@@ -1110,6 +1185,8 @@ class MainWindow(QMainWindow):
         self.tabifyDockWidget(fdock,bdock)
         self.roi_panel=ROIPanel(self.canvas)
         self.roi_panel.export_requested.connect(self.export_roi)
+        self.canvas.rois_changed.connect(self.save_roi_annotations)
+        self.canvas.roi_notice.connect(lambda msg:self.roi_panel.archive_note.setText(msg))
         rdock=QDockWidget("ROI 裁剪",self)
         rdock.setWidget(self.roi_panel)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,rdock)
@@ -1122,6 +1199,7 @@ class MainWindow(QMainWindow):
         self.splitDockWidget(left,navdock,Qt.Orientation.Vertical)
         self.canvas.changed.connect(self.update_status)
         self.canvas.error.connect(lambda msg:self.statusBar().showMessage(msg))
+        self.canvas.error.connect(lambda msg:self.roi_panel.archive_note.setText(msg) if self.canvas.roi_mode!='pan' else None)
         self.statusBar().showMessage("CPU 浏览原型 · 原始文件只读")
         self.setAcceptDrops(True)
         menu=self.menuBar().addMenu("设置")
@@ -1176,7 +1254,7 @@ class MainWindow(QMainWindow):
         if not parent:
             return
         stem=Path(self.source).stem or "slide"
-        target=Path(parent)/f"{stem}_ROI_{i+1:03d}"
+        target=Path(parent)/f"{stem}_ROI_{i+1:03d}_{roi.uid[:8]}"
         if target.exists():
             QMessageBox.warning(self,"目录已存在","请选择另一目录，避免覆盖已有科研图像。")
             return
@@ -1218,6 +1296,7 @@ class MainWindow(QMainWindow):
                 pass
         try:
             future.result()
+            c.mark_exported(roi.uid)
             QMessageBox.information(self,"导出完成",str(target))
         except Exception as exc:
             QMessageBox.warning(self,"导出未完成",str(exc))
@@ -1367,11 +1446,7 @@ class MainWindow(QMainWindow):
         state=self.canvas.view_state()
         self.states[self.active_path]=state
         self.display_states[self.active_path]=self.current_recipe()
-        from .preferences import signature
-        try:
-            self.roi_states[self.active_path]=(signature(self.active_path,self.canvas.reader),tuple(self.canvas.rois))
-        except OSError:
-            pass
+        self.save_roi_annotations()
         if self.remember_views:
             import hashlib,json
             key=hashlib.sha256(self.active_path.encode("utf-8")).hexdigest()
@@ -1381,6 +1456,37 @@ class MainWindow(QMainWindow):
                 self.settings.sync()
             except (OSError,ValueError,TypeError):
                 self.statusBar().showMessage("无法保存当前切片视野",4000)
+
+    def save_roi_annotations(self):
+        if self._restoring_rois or self.active_path is None or self.canvas.reader is None:
+            return
+        if not self._roi_archive_valid:
+            self.roi_panel.archive_note.setText("已有归档无法读取，未覆盖。请保留本地设置并检查。")
+            return
+        try:
+            key=archive_key(self.active_path,self.canvas.reader)
+            record=encode_archive(self.active_path,self.canvas.reader,self.canvas.rois)
+            self.settings.setValue(key,json.dumps(record,ensure_ascii=False,allow_nan=False))
+            self.settings.sync()
+            if self.settings.status()!=QSettings.Status.NoError:
+                raise OSError("local settings write failed")
+            self.roi_panel.archive_note.setText(f"已自动保存 {len(self.canvas.rois)} 个ROI至本机")
+        except (OSError,ValueError,TypeError) as exc:
+            self.roi_panel.archive_note.setText("ROI保存失败："+str(exc))
+
+    def restore_roi_annotations(self,path,reader):
+        self._roi_archive_valid=True
+        if path is None:
+            self.roi_panel.archive_note.setText("演示图：ROI仅本次会话有效")
+            return
+        try:
+            raw=self.settings.value(archive_key(path,reader))
+            if raw is not None:
+                self.canvas.rois=decode_archive(path,reader,json.loads(raw))
+            self.roi_panel.archive_note.setText(f"已恢复 {len(self.canvas.rois)} 个ROI；自动保存已启用")
+        except (OSError,ValueError,TypeError,KeyError) as exc:
+            self._roi_archive_valid=False
+            self.roi_panel.archive_note.setText("ROI归档读取失败，禁止覆盖："+str(exc))
 
     def saved_view(self,path,reader):
         if not self.remember_views or path is None:
@@ -1447,16 +1553,14 @@ class MainWindow(QMainWindow):
         self.save_active_view()
         self.source=str(source)
         self.active_path=path_key
-        self.canvas.set_reader(reader)
-        from .preferences import signature
-        stored=self.roi_states.get(path_key)
-        if stored is not None:
-            try:
-                if stored[0]==signature(path_key,reader):
-                    self.canvas.rois=[r for r in stored[1] if fits(r,reader.info)]
-                    self.canvas.rois_changed.emit()
-            except OSError:
-                pass
+        self._restoring_rois=True
+        try:
+            self.canvas.set_reader(reader)
+            self.canvas.allow_overlap_once=False
+            self.restore_roi_annotations(path_key,reader)
+            self.canvas.rois_changed.emit()
+        finally:
+            self._restoring_rois=False
         self.roi_panel.mode.setCurrentIndex(0)
         self.roi_panel.apply()
         state=self.states.get(path_key) or self.saved_view(path_key,reader)
@@ -1652,6 +1756,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self,event):
         self.save_active_view()
+        self._restoring_rois=True
         self.canvas.shutdown()
         self.sync_magnification(force=True)
         self.navigator.rebuild()
