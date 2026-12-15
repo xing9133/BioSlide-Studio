@@ -145,7 +145,8 @@ def import_results(handoff,result,source,reader,rois):
     if not records:raise ValueError("没有成功且可对应的结果视野")
     return records
 
-def load_mask(record,name):
+def load_mask(record,name,*,alpha=105):
+    if type(alpha) is not int or not 0<=alpha<=255:raise ValueError('invalid mask alpha')
     if name not in record.masks:raise ValueError("未知Mask")
     path,sha=record.masks[name];p=Path(path)
     if sha256_file(p)!=sha:raise ValueError("Mask文件已修改")
@@ -161,5 +162,5 @@ def load_mask(record,name):
             if im.size!=(w,h) or im.mode not in ("1","L"):raise ValueError("Mask结构或尺寸不匹配")
             a=np.asarray(im)
     # Nonzero support only; not instance identity nor cell count.
-    rgba=np.zeros((h,w,4),np.uint8);rgba[...,0]=255;rgba[...,1]=80;rgba[...,3]=np.where(a!=0,105,0)
+    rgba=np.zeros((h,w,4),np.uint8);rgba[...,0]=255;rgba[...,1]=80;rgba[...,3]=np.where(a!=0,alpha,0)
     return rgba

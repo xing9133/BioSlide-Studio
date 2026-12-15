@@ -21,6 +21,7 @@ from dataclasses import replace
 import json
 from .roi_export import export_bundle,export_batch,channel_aliases
 from .analysis_bridge import ENGINES,prepare_handoff,verify_handoff
+from . import result_registry
 from .display_recipe import BrightfieldStyle, adjust_rgb, make_recipe, parse_recipe
 from .fluorescence import default_styles, compose, ChannelStyle, sample_histogram
 from .reader import SyntheticReader, Region
@@ -486,7 +487,10 @@ class SlideCanvas(QWidget):
             if overlay is not None:
                 roi,image=overlay
                 if any(r.uid==roi["uid"] and r.cx==roi["cx"] and r.cy==roi["cy"] and r.width==roi["width"] and r.height==roi["height"] and r.angle==0 for r in self.rois):
+                    p.save()
+                    p.setOpacity(getattr(self,"result_opacity",1.0))
                     p.drawImage(QRectF(roi["cx"]-roi["width"]/2,roi["cy"]-roi["height"]/2,roi["width"],roi["height"]),image)
+                    p.restore()
             p.restore()
             self.draw_rois(p)
             self.draw_scale(p)
@@ -1332,9 +1336,12 @@ class MainWindow(QMainWindow):
         action.triggered.connect(self.import_analysis_results)
         action=analysis_menu.addAction("查看 / 对照已载入结果…")
         action.triggered.connect(self.show_analysis_results)
+        action=analysis_menu.addAction("Mask透明度…")
+        action.triggered.connect(self.set_result_opacity)
         action=analysis_menu.addAction("关闭Mask叠加")
         action.triggered.connect(self.clear_result_overlay)
         self.analysis_results={}
+        self.result_opacity=0.42
         action=analysis_menu.addAction("核验定量交接包…")
         action.triggered.connect(self.check_analysis_handoff)
         color_menu=self.menuBar().addMenu("调色方案")
@@ -1845,6 +1852,27 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("已发起启动请求；请在目标工作站完成映射。",6000)
         except Exception as exc:QMessageBox.warning(self,"启动失败（交接包已保留）",str(exc))
 
+    def result_key(self):
+        return archive_key(self.active_path,self.canvas.reader).replace("roi_annotations/","analysis_receipts/",1)
+
+    def result_receipts(self):
+        from .roi_archive import source_signature
+        raw=self.settings.value(self.result_key(),"[]")
+        return result_registry.validate_receipts(json.loads(raw),source_signature(self.active_path,self.canvas.reader))
+
+    def save_result_receipts(self,rows):
+        self.settings.setValue(self.result_key(),json.dumps(rows,ensure_ascii=False,allow_nan=False))
+        self.settings.sync()
+        if self.settings.status()!=QSettings.Status.NoError:
+            raise OSError("结果索引保存失败")
+
+    def set_result_opacity(self):
+        value,ok=QInputDialog.getInt(self,"Mask显示透明度","叠加不透明度（%）",round(self.result_opacity*100),0,100)
+        if ok:
+            self.result_opacity=value/100
+            self.canvas.result_opacity=self.result_opacity
+            self.canvas.update()
+
     def clear_result_overlay(self):
         self.canvas.result_overlay=None
         self.canvas.update()
@@ -1863,11 +1891,9 @@ class MainWindow(QMainWindow):
             # No reader decoding: only metadata, output files and source identity.
             rows=self.ssi_task(lambda:import_results(handoff,result,self.active_path,c.reader,tuple(c.rois)),
                                "正在核验原始交接和分析结果…")
-            from .roi_archive import archive_key
-            key=archive_key(self.active_path,c.reader)
-            existing=self.analysis_results.setdefault(key,{})
-            for row in rows:existing[(row.engine,row.run,row.field_id)]=row
-            self.statusBar().showMessage(f"载入 {len(rows)} 个结果视野（未自动采纳）",6000)
+            new=result_registry.receipt(handoff,result,rows)
+            self.save_result_receipts(result_registry.merge_receipts(self.result_receipts(),[new]))
+            self.statusBar().showMessage(f"已归档 {len(rows)} 个结果视野（未自动采纳）",6000)
             self.show_analysis_results()
         except Exception as exc:QMessageBox.warning(self,"结果回传失败",str(exc))
 
@@ -1877,9 +1903,16 @@ class MainWindow(QMainWindow):
         from PySide6.QtWidgets import QPlainTextEdit
         c=self.canvas
         if c.reader is None or self.active_path is None:return
-        rows=list(self.analysis_results.get(archive_key(self.active_path,c.reader),{}).values())
+        try:
+            receipts=self.result_receipts()
+            rows,issues=self.ssi_task(lambda:result_registry.recheck(receipts,self.active_path,c.reader,tuple(c.rois)),
+                                     "正在重新核验已归档结果…")
+        except Exception as exc:
+            QMessageBox.warning(self,"结果归档无法读取",str(exc));return
+        if issues:
+            QMessageBox.warning(self,"部分历史结果不可用","原索引保留，不显示未通过校验的记录：\n"+"\n".join(issues[:8]))
         if not rows:
-            self.statusBar().showMessage("本会话暂无该切片的回传结果",5000);return
+            self.statusBar().showMessage("暂无通过校验的归档结果",5000);return
         dialog=QDialog(self)
         dialog.setWindowTitle("定量结果 · 独立引擎 / 独立运行")
         dialog.resize(820,620)
@@ -1913,13 +1946,39 @@ class MainWindow(QMainWindow):
                 uid=r.field_id
                 index=next((j for j,roi in enumerate(c.rois) if roi.uid==uid),-1)
                 if index<0:raise ValueError("ROI已不存在")
-                a=load_mask(r,mask.currentText())
+                a=load_mask(r,mask.currentText(),alpha=255)
+                c.result_opacity=self.result_opacity
                 h,w=a.shape[:2]
                 image=QImage(a.data,w,h,a.strides[0],QImage.Format.Format_RGBA8888).copy()
                 c.result_overlay=(r.roi,image)
                 c.focus_roi(index);c.update();dialog.accept()
             except Exception as exc:QMessageBox.warning(dialog,"不能显示Mask",str(exc))
         button=QPushButton("定位并叠加所选Mask");button.clicked.connect(overlay);layout.addWidget(button)
+        def compare():
+            try:
+                choices=[(r,n) for r in selected for n in r.masks]
+                if len(choices)<2:raise ValueError("同一ROI需至少两份可用Mask")
+                labels=[f"{j+1}. {r.engine} | {Path(r.run).name} | {n}" for j,(r,n) in enumerate(choices)]
+                left,ok=QInputDialog.getItem(dialog,"左侧Mask","选择结果",labels,0,False)
+                if not ok:return
+                right,ok=QInputDialog.getItem(dialog,"右侧Mask","选择结果",labels,1,False)
+                if not ok:return
+                if left==right:raise ValueError("请选择不同结果")
+                d=QDialog(dialog);d.setWindowTitle("Mask并排对照 · 不同指标不直接比较");d.resize(900,540)
+                box=QHBoxLayout(d)
+                from PySide6.QtGui import QPixmap
+                for label in (left,right):
+                    r,n=choices[labels.index(label)]
+                    a=load_mask(r,n,alpha=255)
+                    h,w=a.shape[:2]
+                    image=QImage(a.data,w,h,a.strides[0],QImage.Format.Format_RGBA8888).copy()
+                    col=QVBoxLayout();title=QLabel(label+"\n"+r.algorithm);title.setWordWrap(True);col.addWidget(title)
+                    preview=QLabel();preview.setStyleSheet("background:#121820");preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    preview.setPixmap(QPixmap.fromImage(image).scaled(420,420,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.FastTransformation))
+                    col.addWidget(preview,1);box.addLayout(col,1)
+                d.exec()
+            except Exception as exc:QMessageBox.warning(dialog,"对照失败",str(exc))
+        b=QPushButton("同一ROI：并排查看两份Mask");b.clicked.connect(compare);layout.addWidget(b)
         close=QPushButton("关闭");close.clicked.connect(dialog.reject);layout.addWidget(close)
         refresh_runs();dialog.exec()
 

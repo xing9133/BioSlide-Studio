@@ -24,12 +24,19 @@ def test_quant_return_and_mask(tmp_path):
         write(case/"manifest.json",report)
         rows=import_results(h,result,source,reader,[roi])
         assert rows[0].metrics["MFI"]==123 and rows[0].review=="unreviewed"
+        from bioslide.result_registry import receipt,recheck,merge_receipts
+        entry=receipt(h,result,rows)
+        assert merge_receipts([entry],[entry])==[entry]
+        assert recheck([entry],source,reader,[roi])== (rows,[])
+        assert np.all(load_mask(rows[0],"labels.tif",alpha=255)[...,3]==255)
         assert np.all(load_mask(rows[0],"labels.tif")[...,3]==105)
         from dataclasses import replace
         with pytest.raises(ValueError):import_results(h,result,source,reader,[replace(roi,cx=51)])
         (case/"labels.tif").write_bytes(b"bad")
         with pytest.raises(ValueError):load_mask(rows[0],"labels.tif")
         with pytest.raises(ValueError):import_results(h,result,source,reader,[roi])
+        restored,issues=recheck([entry],source,reader,[roi])
+        assert not restored and issues
 
 def test_adaptive_return_matches_hash_not_order(tmp_path):
     import csv
