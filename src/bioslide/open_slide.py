@@ -2,7 +2,7 @@
 from pathlib import Path
 from .reader import ReaderError
 
-BIOFORMATS={".vsi",".xlef",".xlif",".lof",".lif",".czi",".nd2",".oib",".oif"}
+BIOFORMATS={".vsi",".xlef",".xlif",".lof",".lif",".czi",".nd2",".oib",".oif",".aqproj",".tfcyto"}
 OPENSLIDE={".svs",".ndpi",".mrxs",".scn",".vms",".vmu",".bif",".svslide"}
 TIFF={".tif",".tiff",".btf",".bigtiff",".qptiff"}
 

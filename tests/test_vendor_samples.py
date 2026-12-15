@@ -6,7 +6,7 @@ from bioslide.bioformats_reader import BioFormatsReader
 from bioslide.reader import Region
 
 
-@pytest.mark.parametrize("env",["BIOSLIDE_VSI","BIOSLIDE_XLEF"])
+@pytest.mark.parametrize("env",["BIOSLIDE_VSI","BIOSLIDE_XLEF","BIOSLIDE_TISSUEFAXS"])
 def test_real_vendor_dataset(env):
     path=os.environ.get(env)
     jar=os.environ.get("BIOSLIDE_BF_JAR")
@@ -17,6 +17,8 @@ def test_real_vendor_dataset(env):
     successful=[]
     for series in range(count):
         with BioFormatsReader(path,jar=jar,series=series,z=0,t=0) as r:
+            from bioslide.roi_archive import source_signature
+            before=source_signature(path,r)
             lv=r.info.levels[0]
             w,h=min(128,lv.width),min(128,lv.height)
             x,y=(lv.width-w)//2,(lv.height-h)//2
@@ -27,6 +29,7 @@ def test_real_vendor_dataset(env):
             if w>=2:
                 left=r.read_region(Region(0,x,y,w//2,h))
                 np.testing.assert_array_equal(left,a[:,:,:w//2])
+            assert source_signature(path,r)==before
             successful.append((series,lv.width,lv.height,str(a.dtype),float(np.std(a))))
             print(env,series,r.info,"used files",r.used_files)
     assert successful

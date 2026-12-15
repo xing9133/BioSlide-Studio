@@ -24,6 +24,14 @@ def signature(path,reader):
             raise ValueError(str(exc)) from exc
         if getattr(reader,"opening_bundle",record["bundle"])!=record["bundle"]:
             raise ValueError("MRXS配套目录在打开后发生变化")
+    else:
+        from .vendor_bundle import MULTIFILE,fingerprint
+        if p.suffix.lower() in MULTIFILE and hasattr(reader,"used_files"):
+            from .reader import ReaderError
+            try:record["bundle"]=fingerprint(p,reader.used_files)
+            except ReaderError as exc:raise ValueError(str(exc)) from exc
+            if getattr(reader,"opening_bundle",None)!=record["bundle"]:
+                raise ValueError("多文件项目在打开后发生变化")
     return record
 
 def encode_view(path,reader,state,dpr):

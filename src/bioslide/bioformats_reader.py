@@ -8,6 +8,7 @@ from math import isfinite
 from operator import index
 import numpy as np
 from .magnification import objective_value
+from .vendor_bundle import MULTIFILE,require_version,fingerprint
 from .reader import SlideReader, SlideInfo, Level, ReaderError, UnsupportedLayout, RegionTooLarge
 
 _TYPES = {0: "i1", 1: "u1", 2: "i2", 3: "u2", 4: "i4", 5: "u4",
@@ -83,6 +84,7 @@ class BioFormatsReader(SlideReader):
         self._reader, meta, unit, self.backend_version = _open_java(jar, heap_mib)
         r = self._reader
         try:
+            require_version(path,self.backend_version)
             r.setFlattenedResolutions(False)
             r.setMetadataStore(meta)
             r.setId(str(path))
@@ -96,6 +98,8 @@ class BioFormatsReader(SlideReader):
             if not 0 <= z < self.size_z or not 0 <= t < self.size_t:
                 raise ValueError("Z/T index out of range")
             self.used_files = tuple(str(f) for f in r.getUsedFiles())
+            if path.suffix.lower() in MULTIFILE:
+                self.opening_bundle=fingerprint(path,self.used_files)
             self._samples = int(r.getRGBChannelCount())
             self._effective = int(r.getEffectiveSizeC())
             if r.isIndexed():
@@ -164,9 +168,12 @@ def list_series(path,*,jar,heap_mib=512):
         raise ReaderError(f"Input file not found: {path}")
     r,meta,unit,version=_open_java(jar,heap_mib)
     try:
+        require_version(path,version)
         r.setFlattenedResolutions(False)
         r.setMetadataStore(meta)
         r.setId(str(path))
+        if path.suffix.lower() in MULTIFILE:
+            fingerprint(path,tuple(str(f) for f in r.getUsedFiles()))
         result=[]
         for i in range(int(r.getSeriesCount())):
             r.setSeries(i)

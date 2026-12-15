@@ -2895,14 +2895,15 @@ class MainWindow(QMainWindow):
             if raw is not None:
                 self.canvas.rois=decode_archive(path,reader,json.loads(raw))
             else:
-                if Path(path).suffix.lower()==".mrxs":
+                from .vendor_bundle import MULTIFILE
+                if Path(path).suffix.lower() in MULTIFILE|{".mrxs"}:
                     # A changed companion directory or a legacy signature must never
                     # silently turn a slide with annotations into an empty archive.
                     for key in self.settings.allKeys():
                         if key.startswith("roi_annotations/"):
                             rec=json.loads(self.settings.value(key))
                             if rec.get("source",{}).get("path")==str(Path(path).resolve()):
-                                raise ValueError("发现旧MRXS归档或配套目录变化；请备份并人工核对，禁止自动覆盖")
+                                raise ValueError("发现旧多文件切片归档或配套数据变化；请备份并人工核对，禁止自动覆盖")
                 old=project.legacy_tiff_archive(path,reader,self.settings)
                 if old is not None:
                     self.canvas.rois=old
