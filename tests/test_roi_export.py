@@ -128,3 +128,37 @@ def test_display_preview_matches_png(tmp_path):
         manifest=export_bundle(r,roi,dest,native=False,**opts)
         np.testing.assert_array_equal(np.asarray(preview),np.asarray(Image.open(dest/"display_Merge.png")))
         assert next(f for f in manifest["files"] if f["file"]=="display_Merge.png")["scale_bar"]==bar
+
+
+def test_custom_scale_and_naming_preview(tmp_path):
+    from bioslide.roi_export import ScaleStyle,preview_display,export_batch
+    from dataclasses import replace
+    with SyntheticReader(width=512,height=512) as r:
+        roi=replace(fixed_roi(240,240,240,200,25,"pixels",r.info),group="Model",label="CA1")
+        style=ScaleStyle(position="bottom-left",color="white",thickness=4,font_size=14,length_um=20)
+        opts=dict(source="mouse-01.ome.tif",styles=default_styles(r.info.channels,r.info.dtype),aliases=("DAPI","IBA1"),scale=True,labels=True,scale_style=style)
+        preview,bar=preview_display(r,roi,"Merge",**{k:v for k,v in opts.items() if k!="source"})
+        assert bar["length_um"]==20 and bar["ideal_pixels"]==80
+        assert bar["style"]["position"]=="bottom-left"
+        dest=tmp_path/"named"
+        manifest=export_bundle(r,roi,dest,native=False,naming="group-sample-label",**opts)
+        entry=next(f for f in manifest["files"] if "display_Merge" in f["file"])
+        assert entry["file"].startswith("Model_mouse-01.ome_CA1_ROI001_")
+        np.testing.assert_array_equal(np.asarray(preview),np.asarray(Image.open(dest/entry["file"])))
+        assert entry["scale_bar"]==bar
+        assert any("C02_IBA1.png" in f["file"] for f in manifest["files"])
+        with pytest.raises(ValueError):
+            preview_display(r,roi,"Merge",scale_style=ScaleStyle(length_um=1000))
+        batch=export_batch(r,[roi],tmp_path/"batch",native=False,naming="sample-label",**opts)
+        assert batch["records"][0]["folder"].startswith("mouse-01.ome_CA1_ROI001_")
+        assert (tmp_path/"batch"/batch["records"][0]["manifest"]).is_file()
+        assert roi.export_count==0
+
+def test_safe_naming_no_traversal():
+    from bioslide.roi_export import roi_name
+    from dataclasses import replace
+    with SyntheticReader(width=512,height=512) as r:
+        roi=replace(fixed_roi(200,200,100,100,0,"pixels",r.info),group="../group",label="brain/CA1:*?")
+        name=roi_name("sample.tif",roi,1,"group-sample-label")
+        assert "/" not in name and "\\" not in name and ":" not in name
+        assert not name.startswith(".")
