@@ -10,7 +10,7 @@ import numpy as np
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal, QSettings, QStringListModel
 from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPolygonF, QPen, QKeySequence
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
-    QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox, QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QColorDialog, QCompleter)
+    QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox, QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QColorDialog, QCompleter, QSlider)
 from .cache import TileCache
 from . import project_archive as project
 from .roi import ROI, fixed_roi, dragged_roi, fits, physical_size, overlaps
@@ -868,8 +868,25 @@ class FluorescencePanel(QWidget):
         self.low=QLineEdit()
         self.high=QLineEdit()
         self.gamma=QLineEdit()
-        for title,widget in (("下限",self.low),("上限",self.high),("Gamma",self.gamma)):
-            form.addRow(title,widget)
+        self.window_sliders={}
+        self._window_bounds=(0.,1.)
+        self._preview_timer=QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(140)
+        self._preview_timer.timeout.connect(self.apply_slider_window)
+        for name,title,widget in (("low","下限",self.low),("high","上限",self.high),("gamma","Gamma",self.gamma)):
+            row=QHBoxLayout()
+            slider=QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(10,500) if name=="gamma" else slider.setRange(0,10000)
+            slider.setMinimumWidth(60)
+            slider.setToolTip("拖动预览；右侧可输入精确数值")
+            widget.setMaximumWidth(92)
+            row.addWidget(slider,1);row.addWidget(widget)
+            self.window_sliders[name]=slider
+            slider.valueChanged.connect(lambda value,n=name:self.window_slider_changed(n,value))
+            slider.sliderReleased.connect(self.apply_slider_window)
+            widget.returnPressed.connect(self.apply_window)
+            form.addRow(title,row)
         self.layout.addLayout(form)
         apply=QPushButton("应用窗口 / Gamma")
         apply.clicked.connect(self.apply_window)
@@ -939,6 +956,7 @@ class FluorescencePanel(QWidget):
         self.note.setText("颜色仅用于显示；默认使用原始数据类型范围。" if allowed else "该文件为解码RGB/RGBA；请使用原始多通道读取后端。")
 
     def load_window(self,*args):
+        self._preview_timer.stop()
         index=self.window_channel.currentIndex()
         self.auto_pending=False
         self.histogram.data=None
@@ -948,6 +966,60 @@ class FluorescencePanel(QWidget):
             style=self.styles[index]
             for widget,value in ((self.low,style.low),(self.high,style.high),(self.gamma,style.gamma)):
                 widget.setText(f"{value:.12g}")
+            self.sync_window_sliders()
+
+    def sync_window_sliders(self,*,rescale=True):
+        index=self.window_channel.currentIndex()
+        if not 0<=index<len(self.styles):
+            return
+        s=self.styles[index]
+        if rescale:
+            d=default_styles(self.names,self.dtype)[index]
+            self._window_bounds=(min(d.low,s.low),max(d.high,s.high))
+        lo,hi=self._window_bounds
+        values={"low":round(10000*((s.low-lo)/(hi-lo))),
+                "high":round(10000*((s.high-lo)/(hi-lo))),
+                "gamma":round(100*min(5.,max(.1,s.gamma)))}
+        for name,slider in self.window_sliders.items():
+            old=slider.blockSignals(True)
+            slider.setValue(max(slider.minimum(),min(slider.maximum(),values[name])))
+            slider.blockSignals(old)
+
+    def window_slider_changed(self,name,value):
+        index=self.window_channel.currentIndex()
+        if not 0<=index<len(self.styles):
+            return
+        self.auto_pending=False
+        lo,hi=self._window_bounds
+        if name=="gamma":
+            self.gamma.setText(f"{value/100:.2f}")
+        else:
+            # Respect the other exact numeric endpoint; never cross the window.
+            step=(hi-lo)/10000
+            v=lo+(hi-lo)*value/10000
+            try:
+                other=float(self.high.text() if name=="low" else self.low.text())
+                if not math.isfinite(other):raise ValueError("nonfinite")
+            except (ValueError,OverflowError):
+                other=self.styles[index].high if name=="low" else self.styles[index].low
+                (self.high if name=="low" else self.low).setText(f"{other:.12g}")
+            if (name=="low" and v>=other) or (name=="high" and v<=other):
+                v=max(lo,other-step) if name=="low" else min(hi,other+step)
+                if (name=="low" and v>=other) or (name=="high" and v<=other):
+                    self.sync_window_sliders(rescale=False)
+                    return
+                slider=self.window_sliders[name]
+                old=slider.blockSignals(True)
+                slider.setValue(round(10000*((v-lo)/(hi-lo))))
+                slider.blockSignals(old)
+            (self.low if name=="low" else self.high).setText(f"{v:.12g}")
+        # Coalesce rapidly changing controls; never enqueue per-mouse-event reads.
+        if not self._preview_timer.isActive():
+            self._preview_timer.start()
+
+    def apply_slider_window(self):
+        self._preview_timer.stop()
+        self._apply_window(rescale=False)
 
     def set_window(self,index,low,high,gamma):
         from dataclasses import replace
@@ -955,11 +1027,16 @@ class FluorescencePanel(QWidget):
         self.emit_styles()
 
     def apply_window(self):
+        self._preview_timer.stop()
+        self._apply_window(rescale=True)
+
+    def _apply_window(self,*,rescale):
         index=self.window_channel.currentIndex()
         if index<0:
             return
         try:
             self.set_window(index,self.low.text(),self.high.text(),self.gamma.text())
+            if rescale:self.sync_window_sliders()
         except (ValueError,OverflowError):
             self.sample_note.setText("无效参数：上限必须大于下限，Gamma必须为有限正数。")
 
@@ -993,6 +1070,7 @@ class FluorescencePanel(QWidget):
             self.set_window(index,data["low"],data["high"],self.styles[index].gamma)
             self.low.setText(f"{data['low']:.12g}")
             self.high.setText(f"{data['high']:.12g}")
+            self.sync_window_sliders()
         elif auto:
             self.sample_note.setText("采样强度恒定；保持原窗口。")
 
@@ -1065,13 +1143,30 @@ class BrightfieldPanel(QWidget):
         layout.addWidget(self.mode)
         form=QFormLayout()
         self.controls={}
+        self.sliders={}
+        self._preview_timer=QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(140)
+        self._preview_timer.timeout.connect(self.apply)
         for name,title,lo,hi in self.FIELDS:
             box=QDoubleSpinBox()
             box.setRange(lo,hi)
             box.setDecimals(2)
             box.setSingleStep(.05 if name!="hue" else 5)
             self.controls[name]=box
-            form.addRow(title,box)
+            slider=QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(round(lo*100),round(hi*100))
+            slider.setSingleStep(5 if name!="hue" else 100)
+            slider.setMinimumWidth(60)
+            slider.setToolTip("拖动预览；右侧可输入精确数值")
+            box.setMaximumWidth(88)
+            self.sliders[name]=slider
+            row=QHBoxLayout()
+            row.addWidget(slider,1);row.addWidget(box)
+            form.addRow(title,row)
+            slider.valueChanged.connect(lambda value,n=name:self.controls[n].setValue(value/100))
+            slider.sliderReleased.connect(self.apply)
+            box.valueChanged.connect(lambda value,n=name:self.control_changed(n,value))
         layout.addLayout(form)
         apply=QPushButton("应用")
         apply.clicked.connect(self.apply)
@@ -1089,16 +1184,32 @@ class BrightfieldPanel(QWidget):
     def style(self):
         return BrightfieldStyle(**{name:box.value() for name,box in self.controls.items()})
 
+    def control_changed(self,name,value):
+        slider=self.sliders[name]
+        old=slider.blockSignals(True)
+        slider.setValue(round(value*100))
+        slider.blockSignals(old)
+        if not self._preview_timer.isActive():
+            self._preview_timer.start()
+
     def restore(self,style,enabled,emit=True):
+        self._preview_timer.stop()
         self.mode.blockSignals(True)
         self.mode.setChecked(enabled)
         self.mode.blockSignals(False)
         for name,box in self.controls.items():
+            old=box.blockSignals(True)
             box.setValue(getattr(style,name))
+            box.blockSignals(old)
+            slider=self.sliders[name]
+            old=slider.blockSignals(True)
+            slider.setValue(round(box.value()*100))
+            slider.blockSignals(old)
         if emit:
             self.apply()
 
     def apply(self,*args):
+        self._preview_timer.stop()
         self.changed.emit(self.style() if self.mode.isChecked() else None)
 
 
