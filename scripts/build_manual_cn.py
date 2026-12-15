@@ -110,6 +110,13 @@ try:
     p.set_color(0,(70,100,255));p.set_color(1,(0,255,0));p.set_color(2,(255,0,0))
     drain()
     grab(w,"04_merge")
+    p.request_sample(False);drain()
+    assert p.histogram.data is not None
+    grab(p.histogram,"33_histogram")
+    p.compare.setChecked(True);drain();grab(w,"34_default_compare")
+    p.compare.setChecked(False);drain()
+    p.lock.setChecked(True);grab(w,"35_color_lock")
+    p.lock.setChecked(False)
     w.rotation_slider.setValue(250);drain();grab(w,"21_rotation")
     w.rotation_slider.setValue(0);drain()
     p.solo(1);drain();grab(w,"05_single")
