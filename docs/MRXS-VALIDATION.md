@@ -1,0 +1,8 @@
+# Stage 8.1 MRXS acceptance status
+- Reference: https://openslide.org/formats/mirax/ (same-name companion directory and Slidedat.ini required by OpenSlide).
+- OpenSlide decodes the standard .mrxs format, not native fluorescence channels. Do not use its decoded RGBA8 as original intensity data.
+- Keep the main .mrxs and all companion files together. Do not rename only one. BioSlide checks relative names, sizes, timestamps and the INI SHA256 with a bounded directory scan. This is not a full cryptographic image hash, does not validate proprietary index structure, and cannot detect every same-size/same-timestamp data modification.
+- If companion files are missing/changed, do not overwrite prior ROI archives; old signatures without a bundle fingerprint require manual reconciliation. Current implementation intentionally refuses automatic migration of those local MRXS archives. Keep prior settings/portable backups.
+- SSI still writes only a new copy, and compares the preflight identity of original and copied companion directories. No actual vendor writeback verified.
+- Local acceptance: install project with openslide extra, then run `python scripts/validate_mrxs.py "D:/sample.mrxs"`. Reports level dimensions, calibration metadata, and three region checks at every level against direct OpenSlide. Does not write any source or send data; output contains no path or slide label. This uses the same decoder, not independent CaseViewer verification.
+- Public MIRAX sample archive directory was inaccessible during this round. Actual MRXS image decoding, GUI/vendor annotation compatibility, missing-index reconstruction and TissueFAXS remain pending. Synthetic preflight tests are not real slide validation.

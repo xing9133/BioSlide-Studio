@@ -35,3 +35,11 @@ def test_ini_content_even_preserved_timestamp(tmp_path):
     ini.write_bytes(b"[another]")
     os.utime(ini,ns=(s.st_atime_ns,s.st_mtime_ns))
     assert fingerprint(p)!=before
+
+
+def test_missing_companion_during_open_signature(tmp_path):
+    p=fixture(tmp_path)
+    with SyntheticReader(width=100,height=100) as r:
+        r.opening_bundle=fingerprint(p)
+        (p.with_suffix("")/"Slidedat.ini").unlink()
+        with pytest.raises(ValueError,match="MRXS"):source_signature(p,r)

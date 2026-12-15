@@ -17,7 +17,11 @@ def signature(path,reader):
             "t":getattr(reader,"t",None)}
     if p.suffix.lower()==".mrxs":
         from .mrxs_bundle import fingerprint
-        record["bundle"]=fingerprint(p)
+        from .reader import ReaderError
+        try:
+            record["bundle"]=fingerprint(p)
+        except ReaderError as exc:
+            raise ValueError(str(exc)) from exc
         if getattr(reader,"opening_bundle",record["bundle"])!=record["bundle"]:
             raise ValueError("MRXS配套目录在打开后发生变化")
     return record

@@ -2882,7 +2882,8 @@ class MainWindow(QMainWindow):
                 raise OSError("local settings write failed")
             self.roi_panel.archive_note.setText(f"已自动保存 {len(self.canvas.rois)} 个ROI至本机")
         except (OSError,ValueError,TypeError) as exc:
-            self.roi_panel.archive_note.setText("ROI保存失败："+str(exc))
+            self._roi_archive_valid=False
+            self.roi_panel.archive_note.setText("ROI保存失败，已禁止继续覆盖："+str(exc))
 
     def restore_roi_annotations(self,path,reader):
         self._roi_archive_valid=True
