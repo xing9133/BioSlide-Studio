@@ -1382,3 +1382,59 @@ def test_direct_crop_drag_copy_nudge_and_undo(app,tmp_path):
         assert len(c.rois)==2 and c.rois[0].cx==original.cx
     finally:
         w.close()
+
+
+def test_roi_transform_handles_and_temporary_pan(app,tmp_path):
+    from PySide6.QtCore import QPointF, Qt, QSettings
+    from PySide6.QtTest import QTest
+    from bioslide.roi import fixed_roi,native_region
+    path=tmp_path/"transform.tif"
+    tifffile.imwrite(path,np.zeros((512,512),dtype=np.uint16),tile=(32,32))
+    w=MainWindow(settings=QSettings(str(tmp_path/"transform.ini"),QSettings.Format.IniFormat))
+    w.resize(1366,768);w.show();app.processEvents()
+    try:
+        w.open_path(path)
+        c=w.canvas;c.history_reviewed=True
+        w.quick_roi_mode("pixels")
+        c.add_roi(fixed_roi(200,200,80,60,0,"pixels",c.reader.info))
+        original=c.rois[0]
+        c.fit();drain(c)
+        assert not c.transform_handles()
+        w.roi_panel.transform_toggle.setChecked(True)
+        c.setFocus()
+        assert len(c.transform_handles())==9
+        start=c.transform_handles()[(1,1)]
+        end=c.screen_at(QPointF(280,260))
+        QTest.mousePress(c,Qt.MouseButton.LeftButton,pos=start.toPoint())
+        QTest.mouseMove(c,end.toPoint())
+        assert c.rois[0]==original
+        QTest.mouseRelease(c,Qt.MouseButton.LeftButton,pos=end.toPoint())
+        resized=c.rois[0]
+        assert resized.uid==original.uid and resized.width>110 and resized.height>80
+        native_region(resized,c.reader.info)
+        QTest.keyClick(c,Qt.Key.Key_Z,Qt.KeyboardModifier.ControlModifier)
+        assert c.rois[0]==original
+        handle=c.transform_handles()["rotate"]
+        center=c.screen_at(QPointF(original.cx,original.cy))
+        target=center+c.rotate(handle-center,35)
+        QTest.mousePress(c,Qt.MouseButton.LeftButton,pos=handle.toPoint())
+        QTest.mouseMove(c,target.toPoint())
+        QTest.mouseRelease(c,Qt.MouseButton.LeftButton,pos=target.toPoint())
+        assert abs(c.rois[0].angle-35)<3
+        assert c.rois[0].width==80 and c.rois[0].height==60
+        QTest.keyClick(c,Qt.Key.Key_Z,Qt.KeyboardModifier.ControlModifier)
+        assert c.rois[0]==original
+        previous=QPointF(c.center)
+        start=c.screen_at(QPointF(200,200)).toPoint()
+        end=c.screen_at(QPointF(240,230)).toPoint()
+        QTest.keyPress(c,Qt.Key.Key_Space)
+        QTest.mousePress(c,Qt.MouseButton.LeftButton,pos=start)
+        QTest.mouseMove(c,end)
+        QTest.mouseRelease(c,Qt.MouseButton.LeftButton,pos=end)
+        QTest.keyRelease(c,Qt.Key.Key_Space)
+        assert c.center!=previous and c.rois[0]==original
+        assert c.roi_mode=="pixels" and not c._space_pan
+        c.mark_exported(original.uid)
+        assert not c.transform_handles()
+    finally:
+        w.close()
