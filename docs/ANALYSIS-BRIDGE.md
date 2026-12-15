@@ -14,3 +14,6 @@ Result references are persisted per exact source signature in local QSettings, n
 
 ### Independent engine integration CI
 Pinned Quant Pro c23e369 and Adaptive Lab a73aaef in separate environments. Run actual receivers/algorithms rather than mocked result manifests: synthetic procedural 16-bit field sent to both engines, public CMU-1-Small-Region SVS (existing hash-checked CC0 test fixture) sent to Quant Pro IHC. Reimport actual results, check masks and source hashes, recheck persisted receipt. Headless smoke only, not GUI, not real fluorescence tissue or accuracy certification. Workflow submitted; results pending.
+
+## 0.6.4 project integration and actual workflow evidence
+Three-workstation CI run 49492536019 succeeded on all steps; Quant Pro probe_intensity-cpu-v1 and Adaptive Lab native-0.1.0-candidate ran same synthetic native field; Quant Pro ihc-cpu-v1 ran a public SVS crop as a pipeline smoke test (not validated IHC staining). Result imports, mask sizes, receipt recheck and source hash equality passed. V0.6.3 four routine CIs passed. Project entries now carry optional result receipt references; original source identity retained, no automatic rebind after source relocation. See PROJECT-ARCHIVE.md. This does not establish segmentation accuracy or real fluorescence validation. New CI pending.

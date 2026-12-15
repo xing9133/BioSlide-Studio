@@ -707,3 +707,31 @@ def test_dual_analysis_menu(app):
         assert not any("自动" in s for s in labels)
     finally:
         w.close()
+
+
+def test_project_result_receipts_restore(app,tmp_path):
+    from PySide6.QtCore import QSettings
+    from bioslide.roi_archive import source_signature
+    from bioslide.project_archive import save_project,load_project
+    path=tmp_path/"a.tif"
+    tifffile.imwrite(path,np.zeros((100,100),dtype=np.uint16),tile=(16,16))
+    w=MainWindow(settings=QSettings(str(tmp_path/"one.ini"),QSettings.Format.IniFormat))
+    try:
+        w.add_paths([path])
+        w.open_path(path)
+        sig=source_signature(path,w.canvas.reader)
+        refs=[dict(handoff=str(tmp_path/"handoff"),result=str(tmp_path/"result"),engine="quant-pro",
+                   handoff_sha256="a"*64,records_sha256="b"*64,source=sig)]
+        w.save_result_receipts(refs)
+        f=tmp_path/"study.bioslide"
+        save_project(f,w.project_entries())
+    finally:
+        w.close()
+    other=MainWindow(settings=QSettings(str(tmp_path/"two.ini"),QSettings.Format.IniFormat))
+    try:
+        assert other.import_project_entries(load_project(f))==0
+        other.open_path(path)
+        assert other.result_receipts()==refs
+        assert other.project_entries()[0]["result_receipts"]==refs
+    finally:
+        other.close()

@@ -68,3 +68,30 @@ def test_legacy_single_scene_project(tmp_path):
         r._series_count=2
         with pytest.raises(ValueError):
             restore_entry(entry,p,r,[])
+
+
+def test_project_result_receipts_preserve_and_detach(tmp_path):
+    from bioslide.result_registry import validate_receipts,recheck,index_key
+    from bioslide.roi_archive import source_signature,archive_key
+    p=tmp_path/"a.tif";p.write_bytes(b"fixture")
+    with SyntheticReader(width=200,height=200) as r:
+        roi=fixed_roi(100,100,40,40,0,"pixels",r.info)
+        entry=capture(p,r,[roi],(Point(),1.,0.,(0,),False,False),1.,None)
+        sig=source_signature(p,r)
+        assert index_key(sig)==archive_key(p,r).replace("roi_annotations/","analysis_receipts/",1)
+        refs=[dict(handoff=str(tmp_path/"handoff"),result=str(tmp_path/"result"),engine="quant-pro",
+                   handoff_sha256="a"*64,records_sha256="b"*64,source=sig)]
+        entry["result_receipts"]=refs
+        f=tmp_path/"study.bioslide"
+        save_project(f,[entry])
+        data=load_project(f)[0]
+        assert data["result_receipts"]==refs
+        assert restore_entry(data,p,r,[])[0]==[roi]
+        moved=tmp_path/"moved.tif";shutil.copyfile(p,moved)
+        assert restore_entry(data,moved,r,[],relinked=True)[0]==[roi]
+        assert validate_receipts(refs,source_signature(moved,r),allow_detached=True)==refs
+        valid,issues=recheck(refs,moved,r,[roi])
+        assert not valid and "身份已变更" in issues[0]
+        invalid={**refs[0],"source":{**sig,"width":999}}
+        with pytest.raises(ValueError):
+            save_project(tmp_path/"invalid.bioslide",[{**entry,"result_receipts":[invalid]}])

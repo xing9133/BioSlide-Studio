@@ -1374,6 +1374,16 @@ class MainWindow(QMainWindow):
                 entries.append(project.local_entry(path,records))
             else:
                 entries.append(project.placeholder(path))
+        # Capture the latest local receipts for every archived source, including
+        # unopened slides. Pending entries already carry their original references.
+        for i,entry in enumerate(entries):
+            arc=entry["archive"]
+            if arc is None or any(entry is pending for pending in self.project_pending.values()):
+                continue
+            raw=self.settings.value(result_registry.index_key(arc["source"]),"[]")
+            refs=result_registry.validate_receipts(json.loads(raw),arc["source"],allow_detached=True)
+            if refs:
+                entries[i]={**entry,"result_receipts":refs}
         return entries
 
     def save_project_file(self):
@@ -1388,7 +1398,8 @@ class MainWindow(QMainWindow):
                 path+=".bioslide"
             project.save_project(path,entries)
             unknown=sum(e["archive"] is None for e in entries)
-            QMessageBox.information(self,"项目已保存",f"{len(entries)} 张切片记录；{unknown} 张未归档（历史未知），不含原始图像。")
+            count=sum(len(e.get("result_receipts",[])) for e in entries)
+            QMessageBox.information(self,"项目已保存",f"{len(entries)} 张切片记录；{unknown} 张未归档（历史未知）；{count} 个分析运行引用。原图及分析输出文件需另行保留。")
         except Exception as exc:
             QMessageBox.warning(self,"项目未保存",str(exc))
 
@@ -1468,6 +1479,12 @@ class MainWindow(QMainWindow):
             return
         try:
             rows,view,recipe=project.restore_entry(entry,path,reader,self.canvas.rois,relinked=path in self.project_relinked)
+            # Preflight result-reference merge before changing live ROI state.
+            refs=result_registry.merge_receipts(self.result_receipts(),entry.get("result_receipts",[]))
+            from .roi_archive import source_signature
+            result_registry.validate_receipts(refs,source_signature(path,reader),allow_detached=True)
+            if refs:
+                self.save_result_receipts(refs)
             self.canvas.rois=rows
             self.states.pop(path,None)
             if view is not None:
@@ -1477,7 +1494,7 @@ class MainWindow(QMainWindow):
             self.batch_pending.pop(path,None)
             self.project_pending.pop(path)
             self.project_relinked.discard(path)
-            self.roi_panel.archive_note.setText(f"项目恢复 {len(rows)} 个ROI；仍需核对历史状态")
+            self.roi_panel.archive_note.setText(f"项目恢复 {len(rows)} 个ROI，{len(refs)} 个定量结果引用；仍需核对历史状态")
         except Exception as exc:
             self._roi_archive_valid=False
             self.roi_panel.archive_note.setText("项目恢复冲突；原记录保留，禁止覆盖："+str(exc))
@@ -1858,9 +1875,11 @@ class MainWindow(QMainWindow):
     def result_receipts(self):
         from .roi_archive import source_signature
         raw=self.settings.value(self.result_key(),"[]")
-        return result_registry.validate_receipts(json.loads(raw),source_signature(self.active_path,self.canvas.reader))
+        return result_registry.validate_receipts(json.loads(raw),source_signature(self.active_path,self.canvas.reader),allow_detached=True)
 
     def save_result_receipts(self,rows):
+        from .roi_archive import source_signature
+        result_registry.validate_receipts(rows,source_signature(self.active_path,self.canvas.reader),allow_detached=True)
         self.settings.setValue(self.result_key(),json.dumps(rows,ensure_ascii=False,allow_nan=False))
         self.settings.sync()
         if self.settings.status()!=QSettings.Status.NoError:
