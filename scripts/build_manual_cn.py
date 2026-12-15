@@ -137,6 +137,15 @@ try:
     assert w.canvas.rois[0]==original
     w.canvas.selected_roi=1
     w.canvas.roi_selected.emit(1)
+    w.roi_panel.transform_toggle.setChecked(True)
+    grab(w,"30_roi_handles")
+    w.roi_panel.transform_toggle.setChecked(False)
+    QTest.mouseClick(w.canvas,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.ControlModifier,
+                     pos=w.canvas.screen_at(QPointF(original.cx,original.cy)).toPoint())
+    assert len(w.canvas.selected_indices())==2
+    grab(w,"31_roi_multiselect")
+    modal(w.roi_panel.batch_edit_selected,"32_batch_annotation","批量标注")
+    w.canvas.roi_selected.emit(1)
     w.resize(1366,768);QTest.qWait(150);drain()
     grab(w,"25_compact_rail")
     w.left_toggle.trigger();QTest.qWait(100);drain()
