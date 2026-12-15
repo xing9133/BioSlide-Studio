@@ -25,7 +25,7 @@ groups={
   4:[("21_rotation","拖动角度滑条后的视图旋转")],
   5:[("04_merge","真实多通道荧光工作台（合成演示数据）"),("05_single","单显 FITC 通道（合成演示数据）"),("06_color_menu","调色方案菜单"),("24_small_screen","1366×768 工作台：明场调色滑条")],
   6:[("03_history","真实历史状态确认窗口"),("15_history_menu","标注交换菜单：厂商迁移仍须验证")],
-  7:[("07_roi","手动 ROI、实验组及固定尺寸参数（合成演示数据）"),("22_roi_hover","固定 ROI 光标跟随预览（未写入档案）"),("28_direct_drag","固定ROI模式：按住框内直接拖动"),("29_drag_placed","松开鼠标完成移动，保留尺寸及角度"),("08_export","高清 ROI 导出选项")],
+  7:[("07_roi","手动 ROI、实验组及固定尺寸参数（合成演示数据）"),("22_roi_hover","固定 ROI 光标跟随预览（未写入档案）"),("28_direct_drag","固定ROI模式：按住框内直接拖动"),("29_drag_placed","松开鼠标完成移动，保留尺寸及角度"),("30_roi_handles","解锁后显示八个尺寸控制点及旋转柄"),("31_roi_multiselect","Ctrl多选真实画布和列表"),("32_batch_annotation","批量标注选择字段"),("08_export","高清 ROI 导出选项")],
   8:[("19_cross_slide","两张切片已独立选区后的批量导出窗口")],
   9:[("09_engine_config","独立工作站本机环境设置"),("10_quant","Quant Pro 定量交接窗口"),("11_adaptive","Adaptive Lab 定量交接窗口"),("14_analysis_menu","科研定量菜单"),("23_mask_opacity","Mask透明度实时滑条")],
   10:[("12_overview","全景、局部图及独立标尺设置"),("13_figure_menu","科研组图菜单")],
