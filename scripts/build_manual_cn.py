@@ -110,6 +110,8 @@ try:
     p.set_color(0,(70,100,255));p.set_color(1,(0,255,0));p.set_color(2,(255,0,0))
     drain()
     grab(w,"04_merge")
+    w.rotation_slider.setValue(250);drain();grab(w,"21_rotation")
+    w.rotation_slider.setValue(0);drain()
     p.solo(1);drain();grab(w,"05_single")
     for row in p.rows:row[0].setChecked(True)
     drain()
@@ -120,8 +122,12 @@ try:
     set_roi(330,250,"Field-A1");set_roi(650,440,"Field-A2")
     drain()
     grab(w,"07_roi")
+    w.canvas.roi_hover=w.canvas.screen_at(QPointF(470,180))
+    grab(w,"22_roi_hover")
+    w.canvas.roi_hover=None
     modal(w.export_roi,"08_export","高清ROI导出")
     modal(w.configure_analysis_engines,"09_engine_config","独立定量工作站")
+    modal(w.set_result_opacity,"23_mask_opacity","Mask显示透明度")
     modal(lambda:w.analysis_handoff("quant-pro"),"10_quant","定量交接",choose_native)
     modal(lambda:w.analysis_handoff("adaptive-lab"),"11_adaptive","定量交接",choose_native)
     modal(w.export_overview_figure,"12_overview","全景及局部图",choose_all)
@@ -140,6 +146,9 @@ try:
         w.open_path(svs);drain()
         w.show_color_panel()
         grab(w,"20_svs")
+        w.resize(1366,768);QTest.qWait(100);drain()
+        w.brightfield_panel.mode.setChecked(True);drain()
+        grab(w,"24_small_screen")
 finally:
     w.close()
 (OUT/"capture-provenance.json").write_text(json.dumps({"commit":os.getenv("GITHUB_SHA","local"),"platform":platform.platform(),"qt_platform":app.platformName(),"screenshots":records,"data":"synthetic procedural TIFF (not tissue); optional CMU-1-Small-Region SVS CC0"},ensure_ascii=False,indent=2),encoding="utf-8")
@@ -160,11 +169,12 @@ groups={
   1:[("01_start","首次启动界面")],
   2:[("02_preferences","快捷键与鼠标配置")],
   3:[("20_svs","真实公开 SVS 样本（CC0）：明场浏览")],
-  5:[("04_merge","真实多通道荧光工作台（合成演示数据）"),("05_single","单显 FITC 通道（合成演示数据）"),("06_color_menu","调色方案菜单")],
+  4:[("21_rotation","拖动角度滑条后的视图旋转")],
+  5:[("04_merge","真实多通道荧光工作台（合成演示数据）"),("05_single","单显 FITC 通道（合成演示数据）"),("06_color_menu","调色方案菜单"),("24_small_screen","1366×768 工作台：明场调色滑条")],
   6:[("03_history","真实历史状态确认窗口"),("15_history_menu","标注交换菜单：厂商迁移仍须验证")],
-  7:[("07_roi","手动 ROI、实验组及固定尺寸参数（合成演示数据）"),("08_export","高清 ROI 导出选项")],
+  7:[("07_roi","手动 ROI、实验组及固定尺寸参数（合成演示数据）"),("22_roi_hover","固定 ROI 光标跟随预览（未写入档案）"),("08_export","高清 ROI 导出选项")],
   8:[("19_cross_slide","两张切片已独立选区后的批量导出窗口")],
-  9:[("09_engine_config","独立工作站本机环境设置"),("10_quant","Quant Pro 定量交接窗口"),("11_adaptive","Adaptive Lab 定量交接窗口"),("14_analysis_menu","科研定量菜单")],
+  9:[("09_engine_config","独立工作站本机环境设置"),("10_quant","Quant Pro 定量交接窗口"),("11_adaptive","Adaptive Lab 定量交接窗口"),("14_analysis_menu","科研定量菜单"),("23_mask_opacity","Mask透明度实时滑条")],
   10:[("12_overview","全景、局部图及独立标尺设置"),("13_figure_menu","科研组图菜单")],
   11:[("16_project_menu","项目归档及恢复菜单"),("17_measure_menu","自由测量菜单")]
 }
