@@ -3,6 +3,7 @@ on:
   push:
     paths:
       - 'scripts/build_manual_cn.py'
+      - 'scripts/render_manual_cn.py'
       - 'docs/USER-MANUAL-CN.md'
       - '.github/workflows/manual-cn.yml'
   workflow_dispatch:
@@ -25,12 +26,14 @@ jobs:
           python -m pip install "weasyprint>=66,<70" "Markdown>=3.7,<4"
       - name: Fetch public SVS fixture
         run: python scripts/fetch_test_samples.py svs
-      - name: Capture real application screens and generate PDF
+      - name: Capture real application screens
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
           python -m py_compile scripts/build_manual_cn.py
-          python scripts/build_manual_cn.py
+          python -X faulthandler scripts/build_manual_cn.py
+      - name: Render PDF in separate process
+        run: python scripts/render_manual_cn.py
       - name: Verify PDF and render representative pages
         run: |
           pdfinfo manual-output/BioSlide-Studio-User-Manual-CN.pdf
