@@ -2,11 +2,11 @@
 
 科研数字切片工作站 / Research whole-slide imaging workstation
 
-**0.3.0-dev0 — desktop viewer prototype, not a validated release.**
+**0.3.1-dev0 — desktop viewer prototype, not a validated release.**
 CPU-first, offline-first, source-preserving. Research only, not clinical diagnosis.
 Stage 2.6 metadata and viewport geometry tests passed. Real VSI and SVS fixture
 jobs passed previously; real XLEF verification remains pending.
-New PySide6 GUI and offscreen tests submitted; no installer.
+Windows GUI smoke passed; Linux initially failed on missing libEGL. New rotation, multi-file and runtime dependency fixes submitted; CI pending. No installer.
 
     python -m pip install -e ".[gui,tiled,openslide]"
     python -m bioslide.viewer

@@ -9,7 +9,7 @@ import numpy as np
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QImage, QPainter
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
-    QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget)
+    QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox)
 from .cache import TileCache
 from .reader import SyntheticReader
 from .tiles import choose_level, visible_tiles
@@ -44,6 +44,7 @@ class SlideCanvas(QWidget):
         self.setMinimumSize(320,240)
         self.reader=None
         self.center=QPointF()
+        self.angle=0.0
         self.zoom=1.0  # logical screen pixels per level-zero pixel
         self.channels=(0,)
         self.level=0
@@ -65,6 +66,7 @@ class SlideCanvas(QWidget):
             self.reader.close()
         self.reader=reader
         self.channels=(0,)
+        self.angle=0.0
         if reader is not None:
             names=tuple(x.lower() for x in reader.info.channels)
             if names[:3]==("red","green","blue"):
@@ -75,25 +77,50 @@ class SlideCanvas(QWidget):
             self.update()
             self.changed.emit()
 
+    @staticmethod
+    def rotate(p,angle):
+        rad=math.radians(angle)
+        c,s=math.cos(rad),math.sin(rad)
+        return QPointF(c*p.x()-s*p.y(),s*p.x()+c*p.y())
+
     def bounds(self):
-        w=self.width()/self.zoom/2
-        h=self.height()/self.zoom/2
-        return self.center.x()-w,self.center.y()-h,self.center.x()+w,self.center.y()+h
+        corners=[self.image_at(QPointF(x,y)) for x,y in
+                 ((0,0),(self.width(),0),(0,self.height()),(self.width(),self.height()))]
+        return (min(p.x() for p in corners),min(p.y() for p in corners),
+                max(p.x() for p in corners),max(p.y() for p in corners))
 
     def image_at(self,p):
-        return QPointF(self.center.x()+(p.x()-self.width()/2)/self.zoom,
-                       self.center.y()+(p.y()-self.height()/2)/self.zoom)
+        offset=p-QPointF(self.width()/2,self.height()/2)
+        return self.center+self.rotate(offset/self.zoom,-self.angle)
 
     def screen_at(self,p):
-        return QPointF((p.x()-self.center.x())*self.zoom+self.width()/2,
-                       (p.y()-self.center.y())*self.zoom+self.height()/2)
+        return self.rotate(p-self.center,self.angle)*self.zoom+QPointF(self.width()/2,self.height()/2)
+
+    def set_angle(self,angle):
+        if not math.isfinite(angle):
+            raise ValueError("invalid rotation")
+        self.angle=(angle+180)%360-180
+        self.refresh()
+
+    def view_state(self):
+        return (QPointF(self.center),self.zoom,self.angle,self.channels)
+
+    def restore_state(self,state):
+        center,zoom,angle,channels=state
+        self.center=QPointF(center)
+        self.zoom=zoom
+        self.angle=angle
+        self.set_channels(channels)
 
     def fit(self):
         if self.reader is None:
             return
         lv=self.reader.info.levels[0]
         self.center=QPointF(lv.width/2,lv.height/2)
-        self.zoom=min(self.width()/lv.width,self.height()/lv.height)*.95
+        rad=math.radians(self.angle)
+        c,s=abs(math.cos(rad)),abs(math.sin(rad))
+        w,h=c*lv.width+s*lv.height,s*lv.width+c*lv.height
+        self.zoom=min(self.width()/w,self.height()/h)*.95
         self.refresh()
 
     def native_zoom(self):
@@ -107,8 +134,7 @@ class SlideCanvas(QWidget):
             return
         anchor=self.image_at(p)
         self.zoom=min(32.,max(1e-9,self.zoom*factor))
-        self.center=QPointF(anchor.x()-(p.x()-self.width()/2)/self.zoom,
-                           anchor.y()-(p.y()-self.height()/2)/self.zoom)
+        self.center=anchor-self.rotate((p-QPointF(self.width()/2,self.height()/2))/self.zoom,-self.angle)
         self.refresh()
 
     def set_channels(self,channels):
@@ -169,15 +195,20 @@ class SlideCanvas(QWidget):
                 p.drawText(self.rect(),Qt.AlignmentFlag.AlignCenter,"打开切片，或启动合成数据演示")
                 return
             lv=self.reader.info.levels[self.level]
+            p.save()
+            p.translate(self.width()/2,self.height()/2)
+            p.rotate(self.angle)
+            p.scale(self.zoom,self.zoom)
+            p.translate(-self.center.x(),-self.center.y())
             for r in self.regions:
                 a=self.cache.get((r,self.channels))
                 if a is None:
                     continue
                 image=QImage(a.data,r.width,r.height,a.strides[0],QImage.Format.Format_RGB888)
-                origin=self.screen_at(QPointF(r.x*lv.downsample_x,r.y*lv.downsample_y))
-                dst=QRectF(origin.x(),origin.y(),r.width*lv.downsample_x*self.zoom,
-                           r.height*lv.downsample_y*self.zoom)
+                dst=QRectF(r.x*lv.downsample_x,r.y*lv.downsample_y,
+                           r.width*lv.downsample_x,r.height*lv.downsample_y)
                 p.drawImage(dst,image)
+            p.restore()
             if self.message:
                 p.setPen(QColor("#f5ce8c"))
                 p.drawText(self.rect().adjusted(12,12,-12,-12),
@@ -202,7 +233,7 @@ class SlideCanvas(QWidget):
         if self._drag is not None:
             delta=event.position()-self._drag
             self._drag=event.position()
-            self.center-=delta/self.zoom
+            self.center-=self.rotate(delta/self.zoom,-self.angle)
             self.refresh()
 
     def mouseReleaseEvent(self,event):
@@ -220,10 +251,14 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.canvas)
         self.jar=os.environ.get("BIOSLIDE_BF_JAR")
         self.source=""
+        self.active_path=None
+        self.file_options={}
+        self.states={}
+        self.file_paths=set()
         bar=QToolBar("切片浏览")
         bar.setMovable(False)
         self.addToolBar(bar)
-        for title,callback in (("打开",self.open_dialog),("合成演示",self.demo),
+        for title,callback in (("打开",self.open_dialog),("打开文件夹",self.open_folder),("合成演示",self.demo),
                 ("适应窗口",self.canvas.fit),("100% 像素",self.canvas.native_zoom),
                 ("放大",lambda:self.zoom_center(1.25)),("缩小",lambda:self.zoom_center(.8))):
             action=QAction(title,self)
@@ -233,6 +268,18 @@ class MainWindow(QMainWindow):
         self.channel_box.setMinimumWidth(145)
         self.channel_box.currentIndexChanged.connect(self.channel_changed)
         bar.addWidget(self.channel_box)
+        self.angle_box=QDoubleSpinBox()
+        self.angle_box.setRange(-180,180)
+        self.angle_box.setDecimals(1)
+        self.angle_box.setSuffix("°")
+        self.angle_box.valueChanged.connect(self.canvas.set_angle)
+        bar.addWidget(self.angle_box)
+        self.files=QListWidget()
+        self.files.itemActivated.connect(lambda item:self.open_path(item.data(Qt.ItemDataRole.UserRole)))
+        left=QDockWidget("切片列表（双击切换）",self)
+        left.setWidget(self.files)
+        left.setMinimumWidth(175)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea,left)
         self.details=QLabel("尚未打开图像")
         self.details.setWordWrap(True)
         self.details.setMargin(12)
@@ -249,9 +296,14 @@ class MainWindow(QMainWindow):
     def zoom_center(self,factor):
         self.canvas.zoom_at(factor,QPointF(self.canvas.width()/2,self.canvas.height()/2))
 
-    def attach(self,reader,source):
+    def attach(self,reader,source,*,path_key=None):
+        if self.active_path is not None and self.canvas.reader is not None:
+            self.states[self.active_path]=self.canvas.view_state()
         self.source=str(source)
+        self.active_path=path_key
         self.canvas.set_reader(reader)
+        if path_key in self.states:
+            self.canvas.restore_state(self.states[path_key])
         self.channel_box.blockSignals(True)
         self.channel_box.clear()
         if len(reader.info.channels)>=3:
@@ -265,6 +317,9 @@ class MainWindow(QMainWindow):
                 self.channel_box.setCurrentIndex(i)
                 break
         self.channel_box.blockSignals(False)
+        self.angle_box.blockSignals(True)
+        self.angle_box.setValue(self.canvas.angle)
+        self.angle_box.blockSignals(False)
         self.update_status()
 
     def demo(self):
@@ -293,13 +348,45 @@ class MainWindow(QMainWindow):
 
     def open_dialog(self):
         suffixes=" ".join("*"+x for x in sorted(BIOFORMATS|OPENSLIDE|TIFF))
-        path,_=QFileDialog.getOpenFileName(self,"打开扫描切片","",f"扫描切片 ({suffixes});;全部文件 (*)")
-        if path:
-            self.open_path(path)
+        paths,_=QFileDialog.getOpenFileNames(self,"打开扫描切片","",f"扫描切片 ({suffixes});;全部文件 (*)")
+        self.add_paths(paths,activate=True)
+
+    def open_folder(self):
+        folder=QFileDialog.getExistingDirectory(self,"打开切片文件夹")
+        if folder:
+            self.add_paths([folder],activate=True)
+
+    def add_paths(self,paths,*,activate=False):
+        accepted=[]
+        for raw in paths:
+            root=Path(raw)
+            # Immediate children only; vendor sidecar directories are not traversed.
+            candidates=sorted(root.iterdir()) if root.is_dir() else [root]
+            for path in candidates:
+                if not path.is_file() or path.suffix.lower() not in BIOFORMATS|OPENSLIDE|TIFF:
+                    continue
+                key=str(path.resolve())
+                if key not in self.file_paths:
+                    self.file_paths.add(key)
+                    item=QListWidgetItem(path.name)
+                    item.setToolTip(key)
+                    item.setData(Qt.ItemDataRole.UserRole,key)
+                    self.files.addItem(item)
+                accepted.append(key)
+        if activate and accepted:
+            self.open_path(accepted[0])
+        return accepted
 
     def open_path(self,path):
         try:
+            path=str(Path(path).resolve())
+            if path==self.active_path:
+                return
             backend=select_backend(path)
+            if path in self.file_options:
+                self.attach(open_slide(path,backend=backend,**self.file_options[path]),path,path_key=path)
+                self.highlight_path(path)
+                return
             kwargs={}
             if backend=="bioformats":
                 if not self.jar:
@@ -333,20 +420,31 @@ class MainWindow(QMainWindow):
                     if not ok:
                         return
                     kwargs["series"]=value
-            self.attach(open_slide(path,backend=backend,**kwargs),path)
+            reader=open_slide(path,backend=backend,**kwargs)
+            self.add_paths([path])
+            self.attach(reader,path,path_key=path)
+            self.file_options[path]=kwargs
+            self.highlight_path(path)
         except Exception as exc:
             QMessageBox.warning(self,"无法打开切片",str(exc))
 
+    def highlight_path(self,path):
+        for i in range(self.files.count()):
+            if self.files.item(i).data(Qt.ItemDataRole.UserRole)==path:
+                self.files.setCurrentRow(i)
+                break
+
     def dragEnterEvent(self,event):
-        urls=event.mimeData().urls()
-        if len(urls)==1 and urls[0].isLocalFile() and Path(urls[0].toLocalFile()).is_file():
+        if any(u.isLocalFile() for u in event.mimeData().urls()):
             event.acceptProposedAction()
 
     def dropEvent(self,event):
-        urls=event.mimeData().urls()
-        if len(urls)==1 and urls[0].isLocalFile():
-            self.open_path(urls[0].toLocalFile())
+        paths=[u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        try:
+            self.add_paths(paths,activate=True)
             event.acceptProposedAction()
+        except OSError as exc:
+            QMessageBox.warning(self,"无法读取文件夹",str(exc))
 
     def closeEvent(self,event):
         self.canvas.set_reader(None)

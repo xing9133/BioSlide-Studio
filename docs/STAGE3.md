@@ -27,3 +27,17 @@ No physical desktop or low-memory performance certification.
 CI exercises offscreen Qt, synthetic and generated TIFF plus real SVS fixture.
 New results pending. PySide6 LGPL/GPL/commercial terms and dependencies require
 final distribution audit. No EXE.
+
+
+## 0.3.1 update
+Windows GUI smoke succeeded; Linux failed at import with missing libEGL.so.1
+(run 49465258044). Add Linux runtime packages and switch to PySide6 Essentials
+(no WebEngine/PDF/addons required). New CI pending.
+Multiple files and immediate folder children can be added to the list; double
+click to switch. One open reader at a time. In-memory per-file center, zoom,
+rotation, channel selection and selected series/Z/T retained; no persistence
+across restart and no alternative scene selection for previously opened path yet.
+Arbitrary angle rotation via numeric control, inverse coordinate transform for
+pan/zoom and visible tile bounds. View rotation only; original pixels unchanged.
+Navigator thumbnail, flipping, native export, asynchronous decoding and scale
+bar still pending. No physical desktop acceptance or EXE build.

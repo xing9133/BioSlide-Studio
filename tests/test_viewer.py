@@ -90,3 +90,49 @@ def test_real_svs_gui(app):
     assert w.canvas.cache.used_bytes>0
     assert not w.canvas.grab().isNull()
     w.close()
+
+
+def test_rotation_anchor_and_fit(app):
+    w=MainWindow()
+    w.show()
+    app.processEvents()
+    w.demo()
+    c=w.canvas
+    c.set_angle(37)
+    c.fit()
+    p=QPointF(137,95)
+    original=c.image_at(p)
+    assert (c.screen_at(original)-p).manhattanLength()<1e-7
+    c.zoom_at(1.5,p)
+    assert (c.image_at(p)-original).manhattanLength()<1e-7
+    drain(c)
+    assert not c.grab().isNull()
+    w.close()
+
+
+def test_multi_file_state(app,tmp_path):
+    pytest.importorskip("zarr")
+    paths=[tmp_path/"a.tif",tmp_path/"b.tif"]
+    for i,path in enumerate(paths):
+        tifffile.imwrite(path,np.full((80,100),i+1,dtype=np.uint16),tile=(16,16))
+    w=MainWindow()
+    w.show()
+    app.processEvents()
+    assert len(w.add_paths([tmp_path]))==2
+    w.add_paths(paths)
+    assert w.files.count()==2
+    w.open_path(paths[0])
+    c=w.canvas
+    c.set_angle(31)
+    c.zoom_at(1.4,QPointF(90,70))
+    saved=c.view_state()
+    old=c.reader
+    w.open_path(paths[1])
+    assert old._closed and c.angle==0
+    w.open_path(paths[0])
+    restored=c.view_state()
+    assert (restored[0]-saved[0]).manhattanLength()<1e-7
+    assert restored[1:]==saved[1:]
+    assert w.angle_box.value()==31
+    drain(c)
+    w.close()
