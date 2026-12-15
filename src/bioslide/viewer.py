@@ -356,7 +356,8 @@ class SlideCanvas(QWidget):
             if self.cache.get((r,self.channels)) is None and job!=self._job:
                 self.pending.append(r)
         if self.busy:
-            self.timer.start()
+            # Do not reset the polling deadline on every mouse move.
+            if not self.timer.isActive():self.timer.start()
         else:
             self.timer.stop()
         self.update()
@@ -539,6 +540,23 @@ class SlideCanvas(QWidget):
                            abs(end.x()-start.x())/self.zoom,
                            abs(end.y()-start.y())/self.zoom,angle)
 
+    def fallback_regions(self):
+        """Use only existing, coarser tiles of this reader and display epoch.
+        Never request extra decodes or retain another full-slide image.
+        """
+        if self.reader is None or not self.regions or not any(
+                self.cache.peek((r,self.channels)) is None for r in self.regions):
+            return ()
+        bounds=self.bounds()
+        for level in range(self.level+1,len(self.reader.info.levels)):
+            try:
+                candidates=visible_tiles(self.reader.info,level,bounds,TILE,max_tiles=MAX_VISIBLE)
+            except ValueError:
+                continue
+            ready=tuple(r for r in candidates if self.cache.peek((r,self.channels)) is not None)
+            if ready:return ready
+        return ()
+
     def paintEvent(self,event):
         p=QPainter(self)
         try:
@@ -553,13 +571,16 @@ class SlideCanvas(QWidget):
             p.rotate(self.angle)
             p.scale(-self.zoom if self.flip_x else self.zoom,-self.zoom if self.flip_y else self.zoom)
             p.translate(-self.center.x(),-self.center.y())
-            for r in self.regions:
+            fallback=self.fallback_regions()
+            # Fine tiles replace the transitional coarse preview in source coordinates.
+            for r in (*fallback,*self.regions):
                 a=self.cache.peek((r,self.channels))
                 if a is None:
                     continue
+                tile_lv=self.reader.info.levels[r.level]
                 image=QImage(a.data,r.width,r.height,a.strides[0],QImage.Format.Format_RGB888)
-                dst=QRectF(r.x*lv.downsample_x,r.y*lv.downsample_y,
-                           r.width*lv.downsample_x,r.height*lv.downsample_y)
+                dst=QRectF(r.x*tile_lv.downsample_x,r.y*tile_lv.downsample_y,
+                           r.width*tile_lv.downsample_x,r.height*tile_lv.downsample_y)
                 p.drawImage(dst,image)
             overlay=getattr(self,"result_overlay",None)
             if overlay is not None:
@@ -573,6 +594,10 @@ class SlideCanvas(QWidget):
             self.draw_rois(p)
             self.draw_measurements(p)
             self.draw_scale(p)
+            if fallback and not self.message:
+                p.fillRect(QRectF(8,8,214,24),QColor(15,20,28,220))
+                p.setPen(QColor("#f5ce8c"))
+                p.drawText(QRectF(14,8,202,24),Qt.AlignmentFlag.AlignVCenter,"低分辨率预览 · 正在加载细节")
             if self.message:
                 p.setPen(QColor("#f5ce8c"))
                 p.drawText(self.rect().adjusted(12,12,-12,-12),

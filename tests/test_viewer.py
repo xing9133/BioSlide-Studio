@@ -829,3 +829,109 @@ def test_workspace_compact_and_quick_roi(app,tmp_path):
         c.set_fluorescence(None);c.set_brightfield(None)
         assert c._epoch==epoch
     finally:w.close()
+
+
+def test_cached_coarse_transition_and_epoch_isolation(app):
+    from bioslide.viewer import SlideCanvas,read_preview
+    c=SlideCanvas();c.resize(640,480)
+    try:
+        c.set_reader(SyntheticReader(width=2048,height=1536))
+        c.center=QPointF(1024,768);c.zoom=.25;c.refresh();drain(c)
+        assert c.level==1
+        c.zoom=1.;c.refresh()
+        assert c.level==0 and c.fallback_regions()
+        assert all(r.level==1 for r in c.fallback_regions())
+        assert not c.grab().isNull()
+        drain(c)
+        assert not c.fallback_regions()
+        assert all(c.cache.peek((r,c.channels)) is not None for r in c.regions)
+        # Change display epoch: all previous pixels (including fallback) disappear.
+        c.set_channels((1,))
+        assert not c.fallback_regions() and c.cache.used_bytes==0
+        drain(c)
+        for r in c.regions:
+            np.testing.assert_array_equal(c.cache.peek((r,c.channels)),read_preview(c.reader,r,(1,)))
+        c.set_reader(SyntheticReader(width=2048,height=1536))
+        assert c.cache.used_bytes==0 and not c.fallback_regions()
+    finally:c.shutdown()
+
+
+def test_large_pyramid_navigation_stress(app):
+    import time
+    from bioslide.viewer import SlideCanvas,read_preview,MAX_VISIBLE
+    from bioslide.reader import SlideReader,SlideInfo,Level
+    from bioslide.fluorescence import default_styles
+    from dataclasses import replace
+    class Huge(SlideReader):
+        def __init__(self,offset):
+            self.offset=offset;self.reads=0;self.max_bytes=0
+            levels=tuple(Level((100000+d-1)//d,(80000+d-1)//d,d,d) for d in (1,2,4,8,16,32,64,128,256))
+            super().__init__(SlideInfo(levels,("A","B"),"uint16",.25,.25,"synthetic-stress"))
+        def _read_region(self,region,channels):
+            self.reads+=1
+            d=int(self.info.levels[region.level].downsample_x)
+            x=np.arange(region.x,region.x+region.width,dtype=np.uint64)*d
+            y=np.arange(region.y,region.y+region.height,dtype=np.uint64)*d
+            a=np.stack([((x[None,:]+3*y[:,None]+i*1009+self.offset)%65536).astype(np.uint16) for i in channels])
+            self.max_bytes=max(self.max_bytes,a.nbytes)
+            return a
+    c=SlideCanvas();c.resize(800,600)
+    first=Huge(0);second=Huge(19000)
+    start=time.perf_counter();peak=0
+    try:
+        c.set_reader(first);drain(c)
+        for i in range(64):
+            c.center=QPointF(5000+(i*7919)%90000,5000+(i*3571)%70000)
+            c.zoom=(.02,.05,.25,.5,1.,2.)[i%6]
+            c.set_angle((i*17)%180)
+            if i%8==0:c.toggle_flip("x")
+            if i%7==0:c.set_channels(((i//7)%2,))
+            if i%9==0:
+                styles=default_styles(c.reader.info.channels,c.reader.info.dtype)
+                c.set_fluorescence(tuple(replace(s,gamma=1.2) for s in styles))
+            c.load_next()
+            app.processEvents()
+            peak=max(peak,c.cache.used_bytes)
+            assert len(c.pending)<=MAX_VISIBLE and c.cache.used_bytes<=64*1024**2
+        # Switch during an outstanding decode; old reader is closed only after it finishes.
+        c.set_reader(second)
+        assert first._closed and c.cache.used_bytes==0
+        c.center=QPointF(50000,40000);c.zoom=1.;c.set_angle(37)
+        drain(c)
+        assert c.regions
+        for r in c.regions:
+            actual=c.cache.peek((r,c.channels))
+            assert actual is not None
+            np.testing.assert_array_equal(actual,read_preview(second,r,c.channels))
+        peak=max(peak,c.cache.used_bytes)
+        assert peak<=64*1024**2
+        print("NAVIGATION_STRESS",{"logical_size":[100000,80000],"interactions":64,
+              "reads":first.reads+second.reads,"peak_tile_cache_bytes":peak,
+              "largest_native_region_bytes":max(first.max_bytes,second.max_bytes),
+              "elapsed_s":round(time.perf_counter()-start,3)})
+    finally:c.shutdown()
+    assert second._closed and c.cache.used_bytes==0
+
+
+def test_late_decoder_result_discarded(app):
+    import threading
+    from bioslide.viewer import SlideCanvas,read_preview
+    entered=threading.Event();release=threading.Event()
+    class Slow(SyntheticReader):
+        def _read_region(self,region,channels):
+            if channels==(0,) and not release.is_set():
+                entered.set()
+                if not release.wait(5):raise RuntimeError("fixture timed out")
+            return super()._read_region(region,channels)
+    c=SlideCanvas();c.resize(640,480)
+    try:
+        c.set_reader(Slow(width=1024,height=768))
+        c.load_next();assert entered.wait(5)
+        c.set_channels((1,))
+        release.set();drain(c)
+        assert c.regions
+        for r in c.regions:
+            assert c.cache.peek((r,(0,))) is None
+            np.testing.assert_array_equal(c.cache.peek((r,(1,))),read_preview(c.reader,r,(1,)))
+    finally:
+        release.set();c.shutdown()
