@@ -1309,10 +1309,54 @@ class Navigator(QWidget):
 
 
 class HistogramView(QWidget):
+    window_dragged=Signal(str,float)
+    drag_finished=Signal()
     def __init__(self):
         super().__init__()
         self.data=None
-        self.setMinimumHeight(95)
+        self.window=None
+        self._drag_handle=None
+        self.setMinimumHeight(115)
+        self.setToolTip("采样后拖动青色下限或橙色上限；仅调整显示")
+        self.setMouseTracking(True)
+
+    def set_window(self,low,high):
+        self.window=(float(low),float(high))
+        self.update()
+
+    def extent(self):
+        if not self.data:return None
+        a,b=float(self.data["edges"][0]),float(self.data["edges"][-1])
+        if self.window:a,b=min(a,self.window[0]),max(b,self.window[1])
+        return a,b
+
+    def x_at(self,value):
+        a,b=self.extent()
+        return 8+(value-a)/max(b-a,1e-20)*max(1,self.width()-16)
+
+    def value_at(self,x):
+        a,b=self.extent()
+        return a+max(0.,min(1.,(x-8)/max(1,self.width()-16)))*(b-a)
+
+    def mousePressEvent(self,event):
+        if event.button()!=Qt.MouseButton.LeftButton or not self.data or not self.window:return
+        self._drag_handle=min(("low","high"),key=lambda n:abs(event.position().x()-self.x_at(self.window[0 if n=="low" else 1])))
+        self.setCursor(Qt.CursorShape.SizeHorCursor)
+        self.window_dragged.emit(self._drag_handle,self.value_at(event.position().x()))
+        event.accept()
+
+    def mouseMoveEvent(self,event):
+        if self._drag_handle:
+            self.window_dragged.emit(self._drag_handle,self.value_at(event.position().x()))
+            event.accept()
+
+    def mouseReleaseEvent(self,event):
+        if self._drag_handle and event.button()==Qt.MouseButton.LeftButton:
+            self.window_dragged.emit(self._drag_handle,self.value_at(event.position().x()))
+            self._drag_handle=None
+            self.unsetCursor()
+            self.drag_finished.emit()
+            event.accept()
 
     def paintEvent(self,event):
         p=QPainter(self)
@@ -1324,14 +1368,21 @@ class HistogramView(QWidget):
                 return
             counts=self.data["counts"]
             peak=max(1,max(counts))
-            step=max(1,self.width()-16)/len(counts)
+            edges=self.data["edges"]
             for i,count in enumerate(counts):
-                h=count/peak*(self.height()-27)
-                p.fillRect(QRectF(8+i*step,self.height()-18-h,step,h),QColor("#65a6df"))
+                h=count/peak*(self.height()-35)
+                x=self.x_at(edges[i]);right=self.x_at(edges[i+1])
+                p.fillRect(QRectF(x,self.height()-22-h,max(.5,right-x),h),QColor("#65a6df"))
+            if self.window:
+                for value,color,label in zip(self.window,("#54ded3","#f4b465"),("L","H")):
+                    x=self.x_at(value)
+                    p.setPen(QPen(QColor(color),2))
+                    p.drawLine(QPointF(x,14),QPointF(x,self.height()-22))
+                    p.fillRect(QRectF(x-3,3,6,9),QColor(color))
+            a,b=self.extent()
             p.setPen(QColor("#ccd7df"))
-            p.drawText(8,self.height()-4,f"{self.data['edges'][0]:.5g}")
-            p.drawText(QRectF(8,self.height()-17,self.width()-16,16),Qt.AlignmentFlag.AlignRight,
-                       f"{self.data['edges'][-1]:.5g}")
+            p.drawText(8,self.height()-4,f"{a:.5g}")
+            p.drawText(QRectF(8,self.height()-17,self.width()-16,16),Qt.AlignmentFlag.AlignRight,f"{b:.5g}")
         finally:
             p.end()
 
@@ -1349,12 +1400,27 @@ class FluorescencePanel(QWidget):
         self.mode=QCheckBox("启用荧光 Merge 模式")
         self.mode.toggled.connect(self.emit_styles)
         self.layout.addWidget(self.mode)
+        self.compare=QCheckBox("对比：默认强度窗口")
+        self.compare.setToolTip("暂时显示默认上下限和Gamma，保持通道颜色；取消恢复调色")
+        self.compare.toggled.connect(self.emit_styles)
+        self.layout.addWidget(self.compare)
+        self.lock=QCheckBox("锁定当前调色参数")
+        self.lock.setToolTip("防止误调；解锁后可继续编辑，不改变原始数据")
+        self.lock.toggled.connect(self.update_editability)
+        self.layout.addWidget(self.lock)
         self.note=QLabel("颜色仅用于显示；默认使用原始数据类型范围。")
         self.note.setWordWrap(True)
         self.layout.addWidget(self.note)
         self.row_widget=QWidget()
         self.row_layout=QVBoxLayout(self.row_widget)
         self.layout.addWidget(self.row_widget)
+        visibility=QHBoxLayout()
+        self.show_all=QPushButton("全部显示")
+        self.hide_all=QPushButton("全部隐藏")
+        self.show_all.clicked.connect(lambda:self.set_all_visible(True))
+        self.hide_all.clicked.connect(lambda:self.set_all_visible(False))
+        visibility.addWidget(self.show_all);visibility.addWidget(self.hide_all)
+        self.layout.addLayout(visibility)
         self.window_channel=QComboBox()
         self.window_channel.currentIndexChanged.connect(self.load_window)
         self.layout.addWidget(QLabel("通道显示窗口（原始强度单位）"))
@@ -1383,10 +1449,12 @@ class FluorescencePanel(QWidget):
             widget.returnPressed.connect(self.apply_window)
             form.addRow(title,row)
         self.layout.addLayout(form)
-        apply=QPushButton("应用窗口 / Gamma")
-        apply.clicked.connect(self.apply_window)
-        self.layout.addWidget(apply)
+        self.apply_button=QPushButton("应用窗口 / Gamma")
+        self.apply_button.clicked.connect(self.apply_window)
+        self.layout.addWidget(self.apply_button)
         self.histogram=HistogramView()
+        self.histogram.window_dragged.connect(self.histogram_changed)
+        self.histogram.drag_finished.connect(self.apply_slider_window)
         self.layout.addWidget(self.histogram)
         self.sample_note=QLabel("固定网格采样；非全图统计。")
         self.sample_note.setWordWrap(True)
@@ -1395,14 +1463,14 @@ class FluorescencePanel(QWidget):
         buttons=QHBoxLayout()
         sample=QPushButton("采样直方图")
         sample.clicked.connect(lambda:self.request_sample(False))
-        auto=QPushButton("自动拉伸")
-        auto.clicked.connect(lambda:self.request_sample(True))
+        self.auto_button=QPushButton("自动拉伸")
+        self.auto_button.clicked.connect(lambda:self.request_sample(True))
         buttons.addWidget(sample)
-        buttons.addWidget(auto)
+        buttons.addWidget(self.auto_button)
         self.layout.addLayout(buttons)
-        reset_window=QPushButton("重置窗口和Gamma")
-        reset_window.clicked.connect(self.reset_window)
-        self.layout.addWidget(reset_window)
+        self.reset_window_button=QPushButton("重置当前通道窗口 / Gamma")
+        self.reset_window_button.clicked.connect(self.reset_window)
+        self.layout.addWidget(self.reset_window_button)
         self.reset=QPushButton("恢复默认通道颜色")
         self.reset.clicked.connect(self.reset_colors)
         self.layout.addWidget(self.reset)
@@ -1410,8 +1478,13 @@ class FluorescencePanel(QWidget):
         self.names=()
         self.dtype="uint8"
         self.setEnabled(False)
+        self.update_editability()
 
     def configure(self,names,dtype,allowed=True):
+        self._preview_timer.stop()
+        self.auto_pending=False
+        for widget in (self.compare,self.lock):
+            old=widget.blockSignals(True);widget.setChecked(False);widget.blockSignals(old)
         self.mode.blockSignals(True)
         self.mode.setChecked(False)
         self.mode.blockSignals(False)
@@ -1449,12 +1522,61 @@ class FluorescencePanel(QWidget):
             self.update_color(i)
         self.setEnabled(bool(allowed and self.names))
         self.note.setText("颜色仅用于显示；默认使用原始数据类型范围。" if allowed else "该文件为解码RGB/RGBA；请使用原始多通道读取后端。")
+        self.update_editability()
+
+    def update_editability(self,*args):
+        locked=self.lock.isChecked() or self.compare.isChecked()
+        if locked:
+            self._preview_timer.stop()
+            self.auto_pending=False
+        for widget in (self.row_widget,self.show_all,self.hide_all,self.low,self.high,self.gamma,self.apply_button,self.histogram,self.auto_button,self.reset_window_button,self.reset,*self.window_sliders.values()):
+            widget.setEnabled(not locked)
+        self.mode.setEnabled(not self.lock.isChecked() and not self.compare.isChecked())
+        self.lock.setEnabled(not self.compare.isChecked())
+        self.compare.setEnabled(self.mode.isChecked())
+        if locked and self.styles:
+            index=self.window_channel.currentIndex()
+            if 0<=index<len(self.styles):
+                s=self.styles[index]
+                for widget,value in ((self.low,s.low),(self.high,s.high),(self.gamma,s.gamma)):
+                    widget.setText(f"{value:.12g}")
+                self.sync_window_sliders()
+
+    def histogram_changed(self,name,value):
+        if self.lock.isChecked() or self.compare.isChecked():return
+        index=self.window_channel.currentIndex()
+        if not 0<=index<len(self.styles):return
+        self.auto_pending=False
+        try:
+            lo,hi=float(self.low.text()),float(self.high.text())
+            if not all(math.isfinite(v) for v in (lo,hi,value)):return
+        except ValueError:return
+        step=max(abs(hi-lo)*1e-6,1e-9)
+        if name=="low":lo=min(value,hi-step)
+        else:hi=max(value,lo+step)
+        self.low.setText(f"{lo:.12g}");self.high.setText(f"{hi:.12g}")
+        self.histogram.set_window(lo,hi)
+        a,b=self._window_bounds
+        if lo<a or hi>b:self._window_bounds=(min(a,lo),max(b,hi))
+        a,b=self._window_bounds
+        for key,v in (("low",lo),("high",hi)):
+            slider=self.window_sliders[key]
+            old=slider.blockSignals(True);slider.setValue(round(10000*(v-a)/(b-a)));slider.blockSignals(old)
+        if not self._preview_timer.isActive():self._preview_timer.start()
+
+    def set_all_visible(self,visible):
+        if self.lock.isChecked() or self.compare.isChecked():return
+        self.styles=tuple(replace(s,enabled=visible) for s in self.styles)
+        for check,_ in self.rows:
+            old=check.blockSignals(True);check.setChecked(visible);check.blockSignals(old)
+        self.emit_styles()
 
     def load_window(self,*args):
         self._preview_timer.stop()
         index=self.window_channel.currentIndex()
         self.auto_pending=False
         self.histogram.data=None
+        self.histogram._drag_handle=None
         self.histogram.update()
         self.sample_note.setText("固定网格采样；非全图统计。")
         if 0<=index<len(self.styles):
@@ -1471,6 +1593,7 @@ class FluorescencePanel(QWidget):
         if rescale:
             d=default_styles(self.names,self.dtype)[index]
             self._window_bounds=(min(d.low,s.low),max(d.high,s.high))
+        self.histogram.set_window(s.low,s.high)
         lo,hi=self._window_bounds
         values={"low":round(10000*((s.low-lo)/(hi-lo))),
                 "high":round(10000*((s.high-lo)/(hi-lo))),
@@ -1508,6 +1631,8 @@ class FluorescencePanel(QWidget):
                 slider.setValue(round(10000*((v-lo)/(hi-lo))))
                 slider.blockSignals(old)
             (self.low if name=="low" else self.high).setText(f"{v:.12g}")
+        try:self.histogram.set_window(float(self.low.text()),float(self.high.text()))
+        except ValueError:pass
         # Coalesce rapidly changing controls; never enqueue per-mouse-event reads.
         if not self._preview_timer.isActive():
             self._preview_timer.start()
@@ -1526,12 +1651,13 @@ class FluorescencePanel(QWidget):
         self._apply_window(rescale=True)
 
     def _apply_window(self,*,rescale):
+        if self.lock.isChecked() or self.compare.isChecked():return
         index=self.window_channel.currentIndex()
         if index<0:
             return
         try:
             self.set_window(index,self.low.text(),self.high.text(),self.gamma.text())
-            if rescale:self.sync_window_sliders()
+            self.sync_window_sliders(rescale=rescale)
         except (ValueError,OverflowError):
             self.sample_note.setText("无效参数：上限必须大于下限，Gamma必须为有限正数。")
 
@@ -1561,7 +1687,7 @@ class FluorescencePanel(QWidget):
         self.histogram.data=data
         self.histogram.update()
         self.sample_note.setText(f"Level {data['level']} · {data['n']:,} 有限像素 · P1–P99：{data['low']:.6g}–{data['high']:.6g}")
-        if auto and data["high"]>data["low"]:
+        if auto and not self.lock.isChecked() and not self.compare.isChecked() and data["high"]>data["low"]:
             self.set_window(index,data["low"],data["high"],self.styles[index].gamma)
             self.low.setText(f"{data['low']:.12g}")
             self.high.setText(f"{data['high']:.12g}")
@@ -1583,7 +1709,12 @@ class FluorescencePanel(QWidget):
         self.emit_styles()
 
     def emit_styles(self,*args):
-        self.changed.emit(self.styles if self.mode.isChecked() else None)
+        self.update_editability()
+        styles=self.styles
+        if self.compare.isChecked() and self.mode.isChecked():
+            defaults=default_styles(self.names,self.dtype)
+            styles=tuple(replace(s,low=d.low,high=d.high,gamma=1.) for s,d in zip(styles,defaults))
+        self.changed.emit(styles if self.mode.isChecked() else None)
 
     def update_color(self,index):
         color="#%02x%02x%02x"%self.styles[index].color
@@ -3692,6 +3823,9 @@ class MainWindow(QMainWindow):
 
     def export_preflight(self):
         """All current-slide output actions share source/history/archive checks."""
+        if self.fluorescence_panel.compare.isChecked():
+            QMessageBox.warning(self,"请结束对比预览","取消默认窗口对比后再导出，避免把临时预览误作正式展示图。")
+            return False
         c=self.canvas
         if c.reader is None or not self._roi_archive_valid or not c.history_reviewed:
             QMessageBox.warning(self,"不能导出","请先核对历史标注及归档冲突")
@@ -3825,12 +3959,16 @@ class MainWindow(QMainWindow):
         if r is None:
             return None
         if self.canvas.fluorescence is not None:
-            return make_recipe(r.info,"fluorescence",self.canvas.fluorescence)
+            # Default-window comparison is temporary, never persist it as a recipe.
+            styles=self.fluorescence_panel.styles if self.fluorescence_panel.compare.isChecked() else self.canvas.fluorescence
+            return make_recipe(r.info,"fluorescence",styles)
         if self.canvas.brightfield is not None and self.canvas.channels==(0,1,2):
             return make_recipe(r.info,"brightfield",self.canvas.brightfield)
         return None
 
     def apply_recipe(self,record):
+        if self.fluorescence_panel.lock.isChecked() or self.fluorescence_panel.compare.isChecked():
+            raise ValueError("请先解锁调色参数并结束默认窗口对比")
         if self.canvas.reader is None:
             raise ValueError("请先打开切片")
         kind,style=parse_recipe(record,self.canvas.reader.info)
