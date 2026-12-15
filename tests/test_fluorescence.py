@@ -25,3 +25,18 @@ def test_defaults_and_validation():
     assert all(s.high==65535 and s.low==0 for s in a)
     with pytest.raises(ValueError):
         ChannelStyle(True,(255,0,0),2,1)
+
+
+def test_gamma_window_and_sampling():
+    from bioslide.reader import SyntheticReader
+    from bioslide.fluorescence import sample_histogram
+    style=ChannelStyle(True,(255,255,255),100,500,2)
+    a=np.array([[100,200,500]],dtype=np.uint16)
+    assert compose([a],[style],1,3)[0,:,0].tolist()==[0,128,255]
+    with SyntheticReader(width=512,height=512) as r:
+        s=sample_histogram(r,0)
+        assert s["n"]<=147456
+        assert s["level"]==1
+        assert sum(s["counts"])==s["n"]
+        assert s["low"]<s["high"]
+        assert s==sample_histogram(r,0)

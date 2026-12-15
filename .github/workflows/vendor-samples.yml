@@ -28,10 +28,7 @@ jobs:
           java-version: '17'
       - run: python -m pip install -e ".[test,bioformats]"
       - name: Download Bio-Formats
-        shell: python
-        run: |
-          import os,urllib.request
-          urllib.request.urlretrieve("https://downloads.openmicroscopy.org/bio-formats/8.3.0/artifacts/bioformats_package.jar",os.environ["BIOSLIDE_BF_JAR"])
+        run: python scripts/fetch_bioformats.py
       - run: python scripts/fetch_test_samples.py vsi
       - run: python -m pytest -v -s tests/test_vendor_samples.py -k BIOSLIDE_VSI
   svs:

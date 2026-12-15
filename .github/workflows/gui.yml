@@ -35,10 +35,7 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Download Bio-Formats
-        shell: python
-        run: |
-          import os,urllib.request
-          urllib.request.urlretrieve("https://downloads.openmicroscopy.org/bio-formats/8.3.0/artifacts/bioformats_package.jar",os.environ["BIOSLIDE_BF_JAR"])
+        run: python scripts/fetch_bioformats.py
       - run: python -m pip install -e ".[test,gui,tiled,openslide,bioformats]"
       - run: python scripts/fetch_test_samples.py svs
       - run: python scripts/fetch_test_samples.py vsi

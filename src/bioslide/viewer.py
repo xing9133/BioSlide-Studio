@@ -12,7 +12,7 @@ from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPolygonF, QPen, QK
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
     QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox, QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QColorDialog)
 from .cache import TileCache
-from .fluorescence import default_styles, compose, ChannelStyle
+from .fluorescence import default_styles, compose, ChannelStyle, sample_histogram
 from .reader import SyntheticReader, Region
 from .geometry import scale_bar
 from .preferences import DEFAULT_KEYS, encode_view, decode_view
@@ -55,6 +55,7 @@ class SlideCanvas(QWidget):
     changed=Signal()
     error=Signal(str)
     overview_ready=Signal(object,str)
+    histogram_ready=Signal(int,object,str)
 
     def __init__(self,parent=None):
         super().__init__(parent)
@@ -80,6 +81,7 @@ class SlideCanvas(QWidget):
         self._future=None
         self._job=None
         self._overview=None
+        self._stats=None
         self._epoch=0
         self.timer=QTimer(self)
         self.timer.setInterval(8)
@@ -91,6 +93,7 @@ class SlideCanvas(QWidget):
         self.regions=()
         self._epoch+=1
         self._overview=None
+        self._stats=None
         self.cache.clear()
         self.wait_for_read()
         if self.reader is not None:
@@ -219,7 +222,7 @@ class SlideCanvas(QWidget):
 
     @property
     def busy(self):
-        return bool(self.pending or self._future is not None or self._overview is not None)
+        return bool(self.pending or self._future is not None or self._overview is not None or self._stats is not None)
 
     def wait_for_read(self):
         # Never close a reader while its native decoder is active. This may
@@ -238,6 +241,12 @@ class SlideCanvas(QWidget):
         if self._executor is not None:
             self._executor.shutdown(wait=True,cancel_futures=True)
             self._executor=None
+
+    def request_histogram(self,index):
+        if self.reader is None or not 0<=index<len(self.reader.info.channels):
+            return
+        self._stats=(self._epoch,index,self.channels)
+        self.timer.start()
 
     def request_overview(self,region):
         self._overview=(self._epoch,region,self.channels)
@@ -292,15 +301,19 @@ class SlideCanvas(QWidget):
             self._future=None
             self._job=None
             current=epoch==self._epoch and channels==self.channels
-            if current and (kind=="overview" or region in self.regions):
+            if current and (kind in ("overview","histogram") or region in self.regions):
                 try:
                     rgb=future.result()
-                    if kind=="overview":
+                    if kind=="histogram":
+                        self.histogram_ready.emit(region,rgb,"")
+                    elif kind=="overview":
                         self.overview_ready.emit(rgb,"")
                     else:
                         self.cache.put((region,channels),rgb)
                 except Exception as exc:
-                    if kind=="overview":
+                    if kind=="histogram":
+                        self.histogram_ready.emit(region,None,str(exc))
+                    elif kind=="overview":
                         self.overview_ready.emit(None,f"缩略图读取失败：{exc}")
                     else:
                         self.pending.clear()
@@ -308,7 +321,11 @@ class SlideCanvas(QWidget):
                         self.error.emit(self.message)
             self.update()
             self.changed.emit()
-        if self._overview is not None:
+        if self._stats is not None:
+            epoch,region,channels=self._stats
+            self._stats=None
+            self._job=("histogram",epoch,region,channels)
+        elif self._overview is not None:
             epoch,region,channels=self._overview
             self._overview=None
             self._job=("overview",epoch,region,channels)
@@ -322,7 +339,10 @@ class SlideCanvas(QWidget):
             self._executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="bioslide-decode")
         reader=self.reader
         channels=self._job[3]
-        self._future=self._executor.submit(read_preview,reader,region,channels,self.fluorescence)
+        if self._job[0]=="histogram":
+            self._future=self._executor.submit(sample_histogram,reader,region)
+        else:
+            self._future=self._executor.submit(read_preview,reader,region,channels,self.fluorescence)
 
     def paintEvent(self,event):
         p=QPainter(self)
@@ -498,9 +518,38 @@ class Navigator(QWidget):
         self.canvas.refresh()
 
 
+class HistogramView(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.data=None
+        self.setMinimumHeight(95)
+
+    def paintEvent(self,event):
+        p=QPainter(self)
+        try:
+            p.fillRect(self.rect(),QColor("#17212b"))
+            if not self.data:
+                p.setPen(QColor("#ccd7df"))
+                p.drawText(self.rect(),Qt.AlignmentFlag.AlignCenter,"点击采样直方图")
+                return
+            counts=self.data["counts"]
+            peak=max(1,max(counts))
+            step=max(1,self.width()-16)/len(counts)
+            for i,count in enumerate(counts):
+                h=count/peak*(self.height()-27)
+                p.fillRect(QRectF(8+i*step,self.height()-18-h,step,h),QColor("#65a6df"))
+            p.setPen(QColor("#ccd7df"))
+            p.drawText(8,self.height()-4,f"{self.data['edges'][0]:.5g}")
+            p.drawText(QRectF(8,self.height()-17,self.width()-16,16),Qt.AlignmentFlag.AlignRight,
+                       f"{self.data['edges'][-1]:.5g}")
+        finally:
+            p.end()
+
+
 class FluorescencePanel(QWidget):
     """Explicit fluorescence display mode; original arrays never modified."""
     changed=Signal(object)
+    sample_requested=Signal(int)
 
     def __init__(self,parent=None):
         super().__init__(parent)
@@ -516,6 +565,37 @@ class FluorescencePanel(QWidget):
         self.row_widget=QWidget()
         self.row_layout=QVBoxLayout(self.row_widget)
         self.layout.addWidget(self.row_widget)
+        self.window_channel=QComboBox()
+        self.window_channel.currentIndexChanged.connect(self.load_window)
+        self.layout.addWidget(QLabel("通道显示窗口（原始强度单位）"))
+        self.layout.addWidget(self.window_channel)
+        form=QFormLayout()
+        self.low=QLineEdit()
+        self.high=QLineEdit()
+        self.gamma=QLineEdit()
+        for title,widget in (("下限",self.low),("上限",self.high),("Gamma",self.gamma)):
+            form.addRow(title,widget)
+        self.layout.addLayout(form)
+        apply=QPushButton("应用窗口 / Gamma")
+        apply.clicked.connect(self.apply_window)
+        self.layout.addWidget(apply)
+        self.histogram=HistogramView()
+        self.layout.addWidget(self.histogram)
+        self.sample_note=QLabel("固定网格采样；非全图统计。")
+        self.sample_note.setWordWrap(True)
+        self.layout.addWidget(self.sample_note)
+        self.auto_pending=False
+        buttons=QHBoxLayout()
+        sample=QPushButton("采样直方图")
+        sample.clicked.connect(lambda:self.request_sample(False))
+        auto=QPushButton("自动拉伸")
+        auto.clicked.connect(lambda:self.request_sample(True))
+        buttons.addWidget(sample)
+        buttons.addWidget(auto)
+        self.layout.addLayout(buttons)
+        reset_window=QPushButton("重置窗口和Gamma")
+        reset_window.clicked.connect(self.reset_window)
+        self.layout.addWidget(reset_window)
         self.reset=QPushButton("恢复默认通道颜色")
         self.reset.clicked.connect(self.reset_colors)
         self.layout.addWidget(self.reset)
@@ -531,6 +611,11 @@ class FluorescencePanel(QWidget):
         self.names=tuple(names)
         self.dtype=dtype
         self.styles=default_styles(self.names,dtype)
+        self.window_channel.blockSignals(True)
+        self.window_channel.clear()
+        self.window_channel.addItems(list(self.names))
+        self.window_channel.blockSignals(False)
+        self.load_window()
         while self.row_layout.count():
             item=self.row_layout.takeAt(0)
             if item.widget() is not None:
@@ -557,6 +642,64 @@ class FluorescencePanel(QWidget):
             self.update_color(i)
         self.setEnabled(bool(allowed and self.names))
         self.note.setText("颜色仅用于显示；默认使用原始数据类型范围。" if allowed else "该文件为解码RGB/RGBA；请使用原始多通道读取后端。")
+
+    def load_window(self,*args):
+        index=self.window_channel.currentIndex()
+        self.auto_pending=False
+        self.histogram.data=None
+        self.histogram.update()
+        self.sample_note.setText("固定网格采样；非全图统计。")
+        if 0<=index<len(self.styles):
+            style=self.styles[index]
+            for widget,value in ((self.low,style.low),(self.high,style.high),(self.gamma,style.gamma)):
+                widget.setText(f"{value:.12g}")
+
+    def set_window(self,index,low,high,gamma):
+        from dataclasses import replace
+        self.styles=tuple(replace(s,low=float(low),high=float(high),gamma=float(gamma)) if j==index else s for j,s in enumerate(self.styles))
+        self.emit_styles()
+
+    def apply_window(self):
+        index=self.window_channel.currentIndex()
+        if index<0:
+            return
+        try:
+            self.set_window(index,self.low.text(),self.high.text(),self.gamma.text())
+        except (ValueError,OverflowError):
+            self.sample_note.setText("无效参数：上限必须大于下限，Gamma必须为有限正数。")
+
+    def reset_window(self):
+        index=self.window_channel.currentIndex()
+        if index<0:
+            return
+        s=default_styles(self.names,self.dtype)[index]
+        self.set_window(index,s.low,s.high,s.gamma)
+        self.load_window()
+
+    def request_sample(self,auto):
+        index=self.window_channel.currentIndex()
+        if index>=0:
+            self.auto_pending=auto
+            self.sample_note.setText("正在采样原始强度…")
+            self.sample_requested.emit(index)
+
+    def receive_sample(self,index,data,error):
+        if index!=self.window_channel.currentIndex():
+            return
+        auto=self.auto_pending
+        self.auto_pending=False
+        if error or data is None:
+            self.sample_note.setText(error or "采样失败")
+            return
+        self.histogram.data=data
+        self.histogram.update()
+        self.sample_note.setText(f"Level {data['level']} · {data['n']:,} 有限像素 · P1–P99：{data['low']:.6g}–{data['high']:.6g}")
+        if auto and data["high"]>data["low"]:
+            self.set_window(index,data["low"],data["high"],self.styles[index].gamma)
+            self.low.setText(f"{data['low']:.12g}")
+            self.high.setText(f"{data['high']:.12g}")
+        elif auto:
+            self.sample_note.setText("采样强度恒定；保持原窗口。")
 
     def emit_styles(self,*args):
         self.changed.emit(self.styles if self.mode.isChecked() else None)
@@ -684,6 +827,8 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,dock)
         self.fluorescence_panel=FluorescencePanel()
         self.fluorescence_panel.changed.connect(self.apply_fluorescence)
+        self.fluorescence_panel.sample_requested.connect(self.canvas.request_histogram)
+        self.canvas.histogram_ready.connect(self.fluorescence_panel.receive_sample)
         scroll=QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(self.fluorescence_panel)

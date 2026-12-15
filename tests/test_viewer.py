@@ -338,3 +338,28 @@ def test_fluorescence_merge_panel(app):
         assert w.channel_box.isEnabled() and c.fluorescence is None
     finally:
         w.close()
+
+
+def test_fluorescence_window_and_histogram(app):
+    w=MainWindow()
+    w.show()
+    app.processEvents()
+    try:
+        w.attach(SyntheticReader(width=512,height=512),"sample")
+        panel=w.fluorescence_panel
+        panel.mode.setChecked(True)
+        panel.low.setText("100")
+        panel.high.setText("2000")
+        panel.gamma.setText("1.5")
+        panel.apply_window()
+        assert panel.styles[0].low==100 and panel.styles[0].gamma==1.5
+        panel.request_sample(True)
+        drain(w.canvas)
+        assert panel.histogram.data is not None
+        assert panel.styles[0].low==panel.histogram.data["low"]
+        assert panel.styles[0].high==panel.histogram.data["high"]
+        assert panel.styles[0].gamma==1.5
+        panel.reset_window()
+        assert panel.styles[0].high==65535 and panel.styles[0].gamma==1
+    finally:
+        w.close()

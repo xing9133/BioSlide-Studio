@@ -58,3 +58,27 @@ def compose(planes,styles,height,width):
                 rgb[:,:,i]+=v*c
         np.minimum(rgb,255,out=rgb)
     return np.rint(rgb).astype(np.uint8)
+
+
+def sample_histogram(reader,channel):
+    """Deterministic 3x3 grid on coarsest level, <=147456 samples.
+    Approximate display range, never a quantitative full-slide histogram.
+    """
+    from .reader import Region
+    level=len(reader.info.levels)-1
+    lv=reader.info.levels[level]
+    w,h=min(128,lv.width),min(128,lv.height)
+    xs=sorted(set(round((lv.width-w)*i/2) for i in range(3)))
+    ys=sorted(set(round((lv.height-h)*i/2) for i in range(3)))
+    parts=[]
+    for y in ys:
+        for x in xs:
+            a=reader.read_region(Region(level,x,y,w,h),[channel])[0].ravel()
+            parts.append(a[np.isfinite(a)])
+    values=np.concatenate(parts).astype(np.float64)
+    if not values.size:
+        raise ValueError("没有有限强度像素")
+    low,high=np.percentile(values,[1,99])
+    counts,edges=np.histogram(values,bins=64)
+    return {"level":level,"n":int(values.size),"low":float(low),"high":float(high),
+            "counts":counts.tolist(),"edges":edges.tolist()}

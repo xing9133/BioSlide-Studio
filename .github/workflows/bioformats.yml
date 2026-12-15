@@ -29,9 +29,6 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Download versioned upstream JAR (CI only)
-        shell: python
-        run: |
-          import os, urllib.request
-          urllib.request.urlretrieve("https://downloads.openmicroscopy.org/bio-formats/8.3.0/artifacts/bioformats_package.jar", os.environ["BIOSLIDE_BF_JAR"])
+        run: python scripts/fetch_bioformats.py
       - run: python -m pip install -e ".[test,bioformats]"
       - run: python -m pytest -q tests/test_bioformats_reader.py tests/test_metadata_tiles.py
