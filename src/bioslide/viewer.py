@@ -129,6 +129,7 @@ class SlideCanvas(QWidget):
     histogram_ready=Signal(int,object,str)
     rois_changed=Signal()
     roi_selected=Signal(int)
+    roi_multi_selected=Signal()
     measurements_changed=Signal()
     roi_notice=Signal(str)
 
@@ -178,6 +179,7 @@ class SlideCanvas(QWidget):
         self.roi_start=None
         self.roi_end=None
         self.selected_roi=-1
+        self.selected_uids=set()
         self.pan_button=Qt.MouseButton.LeftButton
         self.wheel_inverted=False
         self._executor=None
@@ -217,6 +219,7 @@ class SlideCanvas(QWidget):
         self.history_preview=[]
         self.rois=[]
         self.selected_roi=-1
+        self.selected_uids.clear()
         self.roi_start=self.roi_end=None
         self.rois_changed.emit()
         self.fluorescence=None
@@ -595,6 +598,7 @@ class SlideCanvas(QWidget):
         self.update()
 
     def transform_handles(self):
+        if len(self.selected_uids)>1:return {}
         i=self.selected_roi
         if (not self.transform_enabled or self._space_pan or self._roi_copy is not None
                 or self.roi_mode not in ("free","pixels","micrometres","move")
@@ -787,6 +791,7 @@ class SlideCanvas(QWidget):
         index=self.roi_at(pos)
         if index<0:return
         self.selected_roi=index
+        self.selected_uids={self.rois[index].uid}
         self.roi_selected.emit(index)
         self.update()
         roi=self.rois[index]
@@ -832,6 +837,7 @@ class SlideCanvas(QWidget):
         self.allow_overlap_once=False
         self.rois.append(roi)
         self.selected_roi=len(self.rois)-1
+        self.selected_uids={roi.uid}
         self.rois_changed.emit()
         self.update()
 
@@ -851,15 +857,51 @@ class SlideCanvas(QWidget):
 
     def delete_roi(self,index):
         if 0<=index<len(self.rois):
-            self.rois.pop(index)
+            removed=self.rois.pop(index)
+            self.selected_uids.discard(removed.uid)
             self.selected_roi=min(index,len(self.rois)-1)
             self.rois_changed.emit()
             self.update()
+
+    def toggle_roi_selection(self,index):
+        if not 0<=index<len(self.rois):return
+        uid=self.rois[index].uid
+        if uid in self.selected_uids:self.selected_uids.remove(uid)
+        else:self.selected_uids.add(uid)
+        self.selected_roi=index if uid in self.selected_uids else next((i for i,r in enumerate(self.rois) if r.uid in self.selected_uids),-1)
+        self.roi_multi_selected.emit()
+        self.update()
+
+    def selected_indices(self):
+        return [i for i,r in enumerate(self.rois) if r.uid in self.selected_uids]
+
+    def batch_edit_rois(self,indices,*,group=None,note=None):
+        ids=sorted(set(indices))
+        if not ids or group is None and note is None:return False
+        if any(not 0<=i<len(self.rois) or self.rois[i].legacy_source or self.rois[i].export_count for i in ids):
+            self.error.emit("批量编辑仅允许未导出的新ROI；请取消选择锁定区域。")
+            return False
+        if self.external_read or not self.history_reviewed or self.history_preview or not self.move_guard():return False
+        updates={i:replace(self.rois[i],group=self.rois[i].group if group is None else group.strip(),note=self.rois[i].note if note is None else note.strip()) for i in ids}
+        self.rois=[updates.get(i,r) for i,r in enumerate(self.rois)]
+        self.rois_changed.emit();self.update();return True
+
+    def batch_delete_rois(self,indices):
+        ids=set(indices)
+        if not ids or any(not 0<=i<len(self.rois) or self.rois[i].legacy_source or self.rois[i].export_count for i in ids):
+            self.error.emit("批量删除仅允许未导出的新ROI。")
+            return False
+        if self.external_read or not self.history_reviewed or self.history_preview or not self.move_guard():return False
+        self.rois=[r for i,r in enumerate(self.rois) if i not in ids]
+        self.selected_uids.clear();self.selected_roi=-1
+        self.rois_changed.emit();self.update();return True
 
     def focus_roi(self,index):
         if 0<=index<len(self.rois):
             roi=self.rois[index]
             self.selected_roi=index
+            self.selected_uids={roi.uid}
+            self.roi_selected.emit(index)
             self.center=QPointF(roi.cx,roi.cy)
             self.refresh()
 
@@ -941,7 +983,7 @@ class SlideCanvas(QWidget):
     def draw_rois(self,p):
         for i,roi in enumerate(self.rois):
             points=[self.screen_at(QPointF(x,y)) for x,y in roi.corners()]
-            p.setPen(QPen(QColor("#4d95ff" if roi.legacy_source else group_color(roi.group)),3 if i==self.selected_roi else 1))
+            p.setPen(QPen(QColor("#4d95ff" if roi.legacy_source else group_color(roi.group)),3 if i==self.selected_roi or roi.uid in self.selected_uids else 1))
             p.drawPolygon(QPolygonF(points))
             p.drawText(points[0]+QPointF(3,-4),("历史保护区 · " if roi.legacy_source else "")+f"ROI {i+1} · {roi.group or '未分组'}"+(f" · {roi.label}" if roi.label else "")+(" ✓" if roi.export_count else ""))
         for roi in self.history_preview:
@@ -1058,6 +1100,9 @@ class SlideCanvas(QWidget):
         if self.reader is not None and self._space_pan and event.button()==Qt.MouseButton.LeftButton:
             self._drag=event.position();self._space_drag=True
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept();return
+        if self.reader is not None and event.button()==Qt.MouseButton.LeftButton and self.roi_mode in ("move","free","pixels","micrometres") and self._roi_copy is None and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.toggle_roi_selection(self.roi_at(event.position()))
             event.accept();return
         if self.reader is not None and event.button()==Qt.MouseButton.LeftButton:
             handle=self.transform_hit(event.position())
@@ -1760,10 +1805,25 @@ class ROIPanel(QWidget):
         self.roi_summary=QLabel("ROI：0")
         layout.addWidget(self.roi_summary)
         self.items=QListWidget()
+        from PySide6.QtWidgets import QAbstractItemView
+        self.items.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.items.currentRowChanged.connect(self.select_roi)
-        canvas.roi_selected.connect(self.items.setCurrentRow)
+        self.items.itemSelectionChanged.connect(self.sync_list_selection)
+        canvas.roi_selected.connect(self.select_single_from_canvas)
+        canvas.roi_multi_selected.connect(self.sync_canvas_selection)
         self.items.itemActivated.connect(lambda item:canvas.focus_roi(self.items.row(item)))
         layout.addWidget(self.items)
+        self.multi_note=QLabel("Ctrl点击画布或列表多选；Shift列表连续选择")
+        self.multi_note.setWordWrap(True)
+        layout.addWidget(self.multi_note)
+        batch_row=QHBoxLayout()
+        group_button=QPushButton("批量标注…")
+        group_button.clicked.connect(self.batch_edit_selected)
+        batch_row.addWidget(group_button)
+        select_button=QPushButton("选中未导出")
+        select_button.clicked.connect(self.select_unexported)
+        batch_row.addWidget(select_button)
+        layout.addLayout(batch_row)
         row=QHBoxLayout()
         locate=QPushButton("定位")
         locate.clicked.connect(lambda:canvas.focus_roi(self.items.currentRow()))
@@ -1865,7 +1925,58 @@ class ROIPanel(QWidget):
         self.canvas.next_group=""
         self.refresh_groups()
 
+    def select_single_from_canvas(self,index):
+        self.items.clearSelection()
+        self.items.setCurrentRow(index)
+        self.sync_list_selection()
+
+    def sync_list_selection(self):
+        self.canvas.selected_uids={self.canvas.rois[i].uid for i in (self.items.row(item) for item in self.items.selectedItems()) if 0<=i<len(self.canvas.rois)}
+        self.multi_note.setText(f"已选 {len(self.canvas.selected_uids)} 个ROI · Ctrl多选 / Shift连续选择")
+        self.canvas.update()
+
+    def sync_canvas_selection(self):
+        from PySide6.QtCore import QItemSelectionModel
+        wanted=set(self.canvas.selected_uids)
+        old=self.items.blockSignals(True)
+        self.items.setCurrentRow(self.canvas.selected_roi,QItemSelectionModel.SelectionFlag.NoUpdate)
+        for i,r in enumerate(self.canvas.rois):
+            self.items.item(i).setSelected(r.uid in wanted)
+        self.items.blockSignals(old)
+        self.select_roi(self.canvas.selected_roi)
+        self.sync_list_selection()
+
+    def select_unexported(self):
+        self.canvas.selected_uids={r.uid for r in self.canvas.rois if not r.legacy_source and not r.export_count}
+        self.canvas.selected_roi=next((i for i,r in enumerate(self.canvas.rois) if r.uid in self.canvas.selected_uids),-1)
+        self.sync_canvas_selection()
+
+    def batch_edit_selected(self):
+        indices=self.canvas.selected_indices()
+        if not indices:return
+        if any(self.canvas.rois[i].legacy_source or self.canvas.rois[i].export_count for i in indices):
+            QMessageBox.warning(self,"批量标注","请仅选择未导出的新ROI。");return
+        dialog=QDialog(self);dialog.setWindowTitle(f"批量标注 · {len(indices)} 个ROI")
+        form=QFormLayout(dialog)
+        change_group=QCheckBox("修改实验组");change_group.setChecked(True)
+        group=QComboBox();group.setEditable(True);group.addItems([""]+self.group_model.stringList());group.lineEdit().setMaxLength(80)
+        change_note=QCheckBox("修改备注")
+        note=QLineEdit();note.setMaxLength(500)
+        form.addRow(change_group,group);form.addRow(change_note,note)
+        form.addRow(QLabel("仅修改勾选的字段；保留各ROI名称、位置及尺寸。"))
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);form.addRow(buttons)
+        if dialog.exec()==QDialog.DialogCode.Accepted:
+            self.canvas.batch_edit_rois(indices,group=group.currentText() if change_group.isChecked() else None,note=note.text() if change_note.isChecked() else None)
+
     def delete_selected(self):
+        indices=self.canvas.selected_indices()
+        if len(indices)>1:
+            if any(self.canvas.rois[i].legacy_source or self.canvas.rois[i].export_count for i in indices):
+                QMessageBox.warning(self,"批量删除","历史保护区和已导出ROI不可批量删除。");return
+            if QMessageBox.question(self,"批量删除",f"确定删除 {len(indices)} 个未导出ROI？") == QMessageBox.StandardButton.Yes:
+                self.canvas.batch_delete_rois(indices)
+            return
         i=self.items.currentRow()
         if not 0<=i<len(self.canvas.rois):
             return
@@ -1894,6 +2005,8 @@ class ROIPanel(QWidget):
         self.canvas.changed.emit()
 
     def edit_selected(self):
+        if len(self.canvas.selected_indices())>1:
+            self.batch_edit_selected();return
         index=self.items.currentRow()
         if not 0<=index<len(self.canvas.rois):
             return
@@ -1936,9 +2049,15 @@ class ROIPanel(QWidget):
             item=QListWidgetItem(("历史 · " if r.legacy_source else "")+f"ROI {i+1} · {r.group or '未分组'} · {r.label or ''} · {r.width}×{r.height}"+(" ✓" if r.export_count else ""))
             item.setToolTip(f"组别颜色 {group_color(r.group)} · {r.uid}")
             self.items.addItem(item)
-        self.items.setCurrentRow(self.canvas.selected_roi)
+        from PySide6.QtCore import QItemSelectionModel
+        self.items.setCurrentRow(self.canvas.selected_roi,QItemSelectionModel.SelectionFlag.NoUpdate)
+        for i,r in enumerate(rows):
+            self.items.item(i).setSelected(r.uid in self.canvas.selected_uids)
+        if not self.canvas.selected_uids and 0<=self.canvas.selected_roi<len(rows):
+            self.items.item(self.canvas.selected_roi).setSelected(True)
         self.items.blockSignals(False)
         self.select_roi(self.canvas.selected_roi)
+        self.sync_list_selection()
         self.allow_once.blockSignals(True)
         self.allow_once.setChecked(self.canvas.allow_overlap_once)
         self.allow_once.blockSignals(False)
@@ -3587,7 +3706,8 @@ class MainWindow(QMainWindow):
         return True
 
     def export_roi(self):
-        self.export_rois([self.canvas.selected_roi],batch=False)
+        indices=self.canvas.selected_indices() or [self.canvas.selected_roi]
+        self.export_rois(indices,batch=len(indices)>1)
 
     def export_rois(self,indices,*,batch):
         c=self.canvas
