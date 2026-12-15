@@ -193,6 +193,7 @@ class SlideCanvas(QWidget):
     def set_reader(self,reader):
         self.cancel_roi_move()
         self._roi_transform=None
+        self.transform_enabled=False
         self._space_pan=self._space_drag=False
         self._drag=None
         self._move_history.clear()
@@ -556,7 +557,7 @@ class SlideCanvas(QWidget):
             try:self.finish_measurement()
             except ValueError as exc:self.error.emit(str(exc))
             event.accept();return
-        if self.roi_mode in ("move","free","pixels","micrometres") and self._roi_move is None and self._roi_copy is None and self.roi_start is None:
+        if self.roi_mode in ("move","free","pixels","micrometres") and self._roi_move is None and self._roi_transform is None and not self._space_pan and self._roi_copy is None and self.roi_start is None:
             if event.key()==Qt.Key.Key_Z and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
                 self.undo_roi_move();event.accept();return
             if event.key()==Qt.Key.Key_D and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -3982,6 +3983,7 @@ class MainWindow(QMainWindow):
         try:
             self.canvas.set_reader(reader)
             self.roi_panel.reset_new_group()
+            self.roi_panel.transform_toggle.setChecked(False)
             self.canvas.allow_overlap_once=False
             self.restore_roi_annotations(path_key,reader)
             self.restore_measurements(path_key,reader)
