@@ -1550,3 +1550,38 @@ def test_fluorescence_batch_lock_compatible_and_compare_recipe(app,tmp_path):
         assert p.lock.isChecked() and w.current_recipe()==record
     finally:
         w.close()
+
+
+def test_workspace_view_modes(app,tmp_path):
+    from PySide6.QtCore import QSettings
+    from PySide6.QtTest import QTest
+    prefs=str(tmp_path/"workspace.ini")
+    w=MainWindow(settings=QSettings(prefs,QSettings.Format.IniFormat))
+    w.show();app.processEvents()
+    try:
+        w.demo();drain(w.canvas)
+        nav=w.navigator
+        w.floating_nav_action.setChecked(True)
+        assert w._floating_nav is not None and w.navigator is nav
+        w._floating_nav.reject();app.processEvents()
+        assert w._floating_nav is None and not w.floating_nav_action.isChecked()
+        assert w._nav_home.indexOf(nav)>=0
+        w.fullscreen_action.setChecked(True);QTest.qWait(50)
+        assert w.isFullScreen() and all(b.isHidden() for b in w._workspace_bars)
+        w.fullscreen_action.setChecked(False);QTest.qWait(50)
+        assert not w.isFullScreen() and not w._workspace_bars[0].isHidden()
+        w.remember_layout_action.setChecked(True)
+        w.slim_toolbar_action.setChecked(True)
+        w.left_toggle.setChecked(False)
+    finally:
+        w.close()
+    second=MainWindow(settings=QSettings(prefs,QSettings.Format.IniFormat))
+    second.show();QTest.qWait(100)
+    try:
+        assert second.remember_layout_action.isChecked()
+        assert second.slim_toolbar_action.isChecked()
+        assert second._left_dock.isHidden()
+        second.reset_workspace()
+        assert not second._left_dock.isHidden()
+    finally:
+        second.close()
