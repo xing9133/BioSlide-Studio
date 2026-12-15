@@ -1,5 +1,5 @@
 """Bounded ROI export. Native TIFF and presentation derivatives stay separate."""
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 import json
 import hashlib
@@ -84,7 +84,37 @@ def render_display(reader,roi,indices,styles,cancel=None,brightfield=None,rgb=Fa
             out[y:y+h,x:x+w]=a
     return out
 
-def annotate(a,roi,info,label,scale):
+@dataclass(frozen=True)
+class ScaleStyle:
+    position: str="bottom-right"
+    color: str="white"
+    thickness: int=3
+    font_size: int=14
+    length_um: float|None=None
+    background: bool=True
+
+    def __post_init__(self):
+        if self.position not in ("bottom-right","bottom-left","top-right","top-left") or self.color not in ("white","black"):
+            raise ValueError("无效标尺位置或颜色")
+        if not 1<=self.thickness<=12 or not 8<=self.font_size<=48:
+            raise ValueError("无效标尺线宽或字号")
+        if self.length_um is not None and (not math.isfinite(self.length_um) or self.length_um<=0):
+            raise ValueError("标尺长度必须为有限正数")
+
+def safe_name(value):
+    import re
+    value=re.sub(r'[^\w.-]+','_',str(value),flags=re.UNICODE).strip(" ._-")[:48]
+    return value or "NA"
+
+def roi_name(source,roi,index,mode="default"):
+    if mode=="default":return f"ROI_{index:03d}_{roi.uid}"
+    if mode not in ("group-sample-label","sample-label"):raise ValueError("未知命名模板")
+    values=[safe_name(Path(source).stem),safe_name(roi.label)]
+    if mode=="group-sample-label":values.insert(0,safe_name(roi.group))
+    # UID suffix prevents collisions without interpreting animal IDs from filenames.
+    return "_".join(values+[f"ROI{index:03d}",roi.uid[:12]])
+
+def annotate(a,roi,info,label,scale,scale_style=None):
     from PIL import Image,ImageDraw,ImageFont
     im=Image.fromarray(a)
     draw=ImageDraw.Draw(im)
@@ -93,7 +123,7 @@ def annotate(a,roi,info,label,scale):
     # Only draw a bar if it fits without misleading clipping.
     size=axis_um(info,roi.angle)
     record=None
-    if scale and size is not None and min(w,h)>=80:
+    if scale_style is None and scale and size is not None and min(w,h)>=80:
         max_um=w*.25*size[0]
         power=10**math.floor(math.log10(max_um))
         length=max(k*power for k in (1,2,5) if k*power<=max_um)
@@ -107,6 +137,35 @@ def annotate(a,roi,info,label,scale):
         draw.line((x,y,x+px,y),fill="white",width=max(1,min(4,round(h/300))))
         draw.text((w-12-tw,y-16),text,font=font,fill="white")
         record={"length_um":length,"ideal_pixels":px}
+    if scale_style is not None and scale:
+        # Rebuild from unannotated pixels, so no default bar remains.
+        im=Image.fromarray(a.copy())
+        draw=ImageDraw.Draw(im)
+        record=None
+        if size is not None and min(w,h)>=80:
+            style=scale_style
+            max_um=w*.25*size[0]
+            power=10**math.floor(math.log10(max_um))
+            length=style.length_um or max(k*power for k in (1,2,5) if k*power<=max_um)
+            px=length/size[0]
+            try:font=ImageFont.load_default(size=style.font_size)
+            except TypeError:font=ImageFont.load_default()
+            text=f"{length:g} um" if length<1000 else f"{length/1000:g} mm"
+            box=draw.textbbox((0,0),text,font=font);tw=box[2]-box[0];th=box[3]-box[1]
+            margin=12;block=max(px,tw)
+            if px<1 or block+2*margin>w or th+style.thickness+2*margin+5>h:
+                raise ValueError("指定标尺长度或字体无法在此ROI内准确显示")
+            left=margin if style.position.endswith("left") else w-margin-block
+            top=margin if style.position.startswith("top") else h-margin-th-style.thickness-5
+            if label and style.position=="top-left":top+=th+12
+            if top+th+style.thickness+5>h-margin:raise ValueError("标尺与标注空间不足")
+            y=top+th+4
+            x=left+(block-px)/2
+            if style.background:
+                draw.rectangle((left-4,top-4,left+block+4,y+style.thickness+4),fill="black" if style.color=="white" else "white")
+            draw.text((left+(block-tw)/2,top-box[1]),text,font=font,fill=style.color)
+            draw.line((x,y,x+px,y),fill=style.color,width=style.thickness)
+            record={"length_um":length,"ideal_pixels":px,"style":asdict(style)}
     if label and min(w,h)>=40:
         # ASCII channel index labels are robust on clean installations.
         text=label
@@ -136,17 +195,17 @@ def display_specs(info,styles=None,channels=(0,),aliases=None):
     return specs
 
 def preview_display(reader,roi,name,*,styles=None,channels=(0,),aliases=None,
-                    brightfield=None,scale=True,labels=True,cancel=None):
+                    brightfield=None,scale=True,labels=True,cancel=None,scale_style=None):
     if roi.legacy_source or not fits(roi,reader.info):raise ValueError("无效ROI")
     spec=next((s for s in display_specs(reader.info,styles,channels,aliases) if s[0]==name),None)
     if spec is None:raise ValueError("无效预览通道")
     _,indices,ss,label,rgb=spec
     a=render_display(reader,roi,indices,ss,cancel,brightfield,rgb)
-    return annotate(a,roi,reader.info,label if labels else "",scale)
+    return annotate(a,roi,reader.info,label if labels else "",scale,scale_style)
 
 def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fmt="png",
                   scale=True,labels=True,bigtiff=False,styles=None,brightfield=None,
-                  channels=(0,),cancel=None,aliases=None,expected_source=None):
+                  channels=(0,),cancel=None,aliases=None,expected_source=None,scale_style=None,naming="default",roi_index=1):
     from PIL import Image
     dst=Path(destination)
     if dst.exists():
@@ -155,6 +214,7 @@ def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fm
         raise ValueError('历史保护区不能作为新ROI导出')
     verify_source(source,reader,expected_source)
     aliases=channel_aliases(reader.info,aliases)
+    prefix="" if naming=="default" else roi_name(source,roi,roi_index,naming)+"_"
     if not fits(roi,reader.info) or not (native or display) or fmt not in ("png","jpeg","tiff"):
         raise ValueError("invalid export request")
     if native:
@@ -175,15 +235,15 @@ def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fm
         if native:
             for i,name in enumerate(info.channels):
                 check_cancel(cancel)
-                filename=f"raw_C{i+1:02d}.tif"
+                filename=f"{prefix}raw_C{i+1:02d}.tif"
                 write_native(temp/filename,reader,roi,i,bigtiff,cancel)
                 files.append({"file":filename,"kind":"native_exact","channel":i,"name":name,"alias":aliases[i]})
         def save_display(name,indices,ss,label,rgb=False):
             check_cancel(cancel)
             a=render_display(reader,roi,indices,ss,cancel,brightfield,rgb)
-            im,bar=annotate(a,roi,info,label if labels else "",scale)
+            im,bar=annotate(a,roi,info,label if labels else "",scale,scale_style)
             ext={"png":"png","jpeg":"jpg","tiff":"tif"}[fmt]
-            fn=f"display_{name}.{ext}"
+            fn=f"{prefix}display_{name}.{ext}"
             opts={"quality":95,"subsampling":0} if fmt=="jpeg" else {}
             im.save(temp/fn,format=fmt.upper(),**opts)
             with (temp/fn).open("rb") as stream:
@@ -203,7 +263,7 @@ def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fm
                   "resampling":"none" if roi.angle==0 else "nearest_neighbor_pixel_centers",
                   "fluorescence_styles":[asdict(s) for s in styles] if styles is not None else None,
                   "brightfield_style":asdict(brightfield) if brightfield is not None else None,
-                  "files":files}
+                  "naming":naming,"scale_style":asdict(scale_style) if scale_style else None,"files":files}
         if expected_source is not None:manifest["source_signature"]=expected_source
         (temp/"manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf-8")
         check_cancel(cancel)
@@ -260,8 +320,8 @@ def export_batch(reader,rois,destination,*,progress=None,cancel=None,**options):
     try:
         for i,roi in enumerate(rois,1):
             check_cancel(cancel)
-            folder=f"ROI_{i:03d}_{roi.uid}"
-            manifest=export_bundle(reader,roi,temp/folder,cancel=cancel,**options)
+            folder=roi_name(options.get("source",""),roi,i,options.get("naming","default"))
+            manifest=export_bundle(reader,roi,temp/folder,cancel=cancel,roi_index=i,**options)
             records.append({"uid":roi.uid,"group":roi.group,"label":roi.label,
                             "folder":folder,"manifest":folder+"/manifest.json",
                             "file_count":len(manifest["files"])})
