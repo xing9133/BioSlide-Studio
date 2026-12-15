@@ -4,6 +4,10 @@ on:
     paths:
       - '.github/workflows/analysis-integration.yml'
       - 'scripts/analysis_integration.py'
+      - 'scripts/combined_figure_browser.cjs'
+      - 'src/bioslide/roi_export.py'
+      - 'src/bioslide/overview_export.py'
+      - 'src/bioslide/image_layout_bridge.py'
       - 'src/bioslide/analysis_*.py'
       - 'src/bioslide/result_registry.py'
   workflow_dispatch:
@@ -25,6 +29,14 @@ jobs:
           repository: xing9133/BioImage-Adaptive-Lab
           ref: a73aaeff5270bd9279925d483d2d5ef0734bd77e
           path: _adaptive
+      - uses: actions/checkout@v4
+        with:
+          repository: xing9133/image-layout
+          ref: 06cedea5ad37ea16e5162fcf9939a4a690862aab
+          path: _layout
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -46,8 +58,18 @@ jobs:
         run: PYTHONPATH="$PWD/_adaptive" .venv-adaptive/bin/python scripts/analysis_integration.py adaptive integration-output
       - name: Verify result return, masks and original source hashes
         run: .venv-slide/bin/python scripts/analysis_integration.py verify integration-output --svs test-data/svs/CMU-1-Small-Region.svs
+      - run: npm install --no-save playwright
+      - run: npx playwright install --with-deps chromium
+      - name: Combine IF, brightfield and overview panels in actual editor
+        run: |
+          python -m http.server 8765 --bind 127.0.0.1 --directory _layout > /tmp/layout-server.log 2>&1 &
+          for i in $(seq 1 20); do curl -fsS http://127.0.0.1:8765/app.html >/dev/null && break; sleep 1; done
+          node scripts/combined_figure_browser.cjs integration-output
       - uses: actions/upload-artifact@v4
         with:
           name: integration-report
-          path: integration-output/integration-report.json
+          path: |
+            integration-output/integration-report.json
+            integration-output/combined-figure.json
+            integration-output/combined-figure-report.json
           if-no-files-found: error
