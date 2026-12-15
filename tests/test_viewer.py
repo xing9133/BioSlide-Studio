@@ -1438,3 +1438,39 @@ def test_roi_transform_handles_and_temporary_pan(app,tmp_path):
         assert not c.transform_handles()
     finally:
         w.close()
+
+
+def test_roi_multiselect_and_protected_batch_actions(app,tmp_path):
+    from PySide6.QtCore import QPointF, Qt, QSettings
+    from PySide6.QtTest import QTest
+    from bioslide.roi import fixed_roi
+    path=tmp_path/"multi.tif"
+    tifffile.imwrite(path,np.zeros((512,512),dtype=np.uint16),tile=(32,32))
+    w=MainWindow(settings=QSettings(str(tmp_path/"multi.ini"),QSettings.Format.IniFormat))
+    w.resize(1366,768);w.show();app.processEvents()
+    try:
+        w.open_path(path)
+        c=w.canvas;c.history_reviewed=True
+        w.quick_roi_mode("pixels")
+        for i,xy in enumerate(((100,100),(250,250),(400,400))):
+            c.add_roi(fixed_roi(*xy,40,40,0,"pixels",c.reader.info))
+            c.edit_roi(i,"Control",f"R{i}","individual")
+        c.fit();drain(c)
+        QTest.mouseClick(c,Qt.MouseButton.LeftButton,Qt.KeyboardModifier.ControlModifier,pos=c.screen_at(QPointF(100,100)).toPoint())
+        assert c.selected_indices()==[0,2]
+        assert len(w.roi_panel.items.selectedItems())==2
+        original=list(c.rois)
+        assert c.batch_edit_rois(c.selected_indices(),group="Model")
+        assert c.rois[0].group==c.rois[2].group=="Model" and c.rois[1]==original[1]
+        assert c.rois[0].uid==original[0].uid and c.rois[0].label=="R0" and c.rois[0].note=="individual"
+        c.mark_exported(c.rois[2].uid)
+        before=list(c.rois)
+        assert not c.batch_edit_rois([0,2],group="Blocked")
+        assert not c.batch_delete_rois([0,2]) and c.rois==before
+        w.roi_panel.select_unexported()
+        assert c.selected_indices()==[0,1]
+        assert c.batch_delete_rois(c.selected_indices())
+        assert len(c.rois)==1 and c.rois[0]==before[2]
+        assert not c.selected_indices()
+    finally:
+        w.close()
