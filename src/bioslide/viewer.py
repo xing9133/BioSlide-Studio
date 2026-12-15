@@ -7,10 +7,10 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal, QSettings, QStringListModel
+from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal, QSettings, QStringListModel, QSize
 from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPolygonF, QPen, QKeySequence
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
-    QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox, QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QColorDialog, QCompleter, QSlider)
+    QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox, QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QColorDialog, QCompleter, QSlider, QStyle)
 from .cache import TileCache
 from . import project_archive as project
 from .roi import ROI, fixed_roi, dragged_roi, fits, physical_size, overlaps
@@ -135,6 +135,8 @@ class SlideCanvas(QWidget):
         super().__init__(parent)
         self.setMinimumSize(320,240)
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setMouseTracking(True)
+        self.roi_hover=None
         self.reader=None
         self.external_read=False
         self.center=QPointF()
@@ -476,6 +478,7 @@ class SlideCanvas(QWidget):
         self.roi_mode=mode
         self.roi_width,self.roi_height,self.roi_angle=width,height,angle
         self.roi_start=self.roi_end=None
+        self.roi_hover=None
         self._drag=None
         self.unsetCursor()
         self.update()
@@ -507,6 +510,9 @@ class SlideCanvas(QWidget):
         self.update()
 
     def keyPressEvent(self,event):
+        if event.key()==Qt.Key.Key_Escape and (self.roi_start is not None or self.roi_hover is not None):
+            self.roi_start=self.roi_end=self.roi_hover=None
+            self.update();event.accept();return
         if event.key()==Qt.Key.Key_Escape and self.measure_points:
             self.measure_points=[]
             self.update();event.accept();return
@@ -669,6 +675,30 @@ class SlideCanvas(QWidget):
         if self.roi_start is not None and self.roi_end is not None:
             p.setPen(QPen(QColor("#ffd65a"),1,Qt.PenStyle.DashLine))
             p.drawRect(QRectF(self.roi_start,self.roi_end).normalized())
+        elif self.roi_hover is not None and self.roi_mode in ("pixels","micrometres"):
+            candidate=self.fixed_roi_preview(self.roi_hover)
+            if candidate is not None:
+                roi,ok=candidate
+                points=[self.screen_at(QPointF(x,y)) for x,y in roi.corners()]
+                color=QColor("#54ded3" if ok else "#ff807c")
+                p.setPen(QPen(color,2,Qt.PenStyle.DashLine))
+                p.drawPolygon(QPolygonF(points))
+                p.drawText(points[0]+QPointF(3,-5),
+                           f"{roi.width:g} × {roi.height:g} px · "+("点击放置" if ok else "不可放置"))
+
+    def fixed_roi_preview(self,pos):
+        """Display-only ghost; no archive writes or pixel reads."""
+        if self.reader is None or self.roi_mode not in ("pixels","micrometres"):
+            return None
+        point=self.image_at(pos)
+        try:
+            roi=fixed_roi(point.x(),point.y(),self.roi_width,self.roi_height,
+                          self.roi_angle,self.roi_mode,self.reader.info)
+        except ValueError:
+            return None
+        ok=(self.history_reviewed and len(self.rois)<500 and fits(roi,self.reader.info)
+            and (self.allow_overlap_once or not overlaps(roi,self.rois)))
+        return roi,ok
 
     def draw_scale(self,p):
         if not self.reader or self.width()<180:
@@ -744,6 +774,11 @@ class SlideCanvas(QWidget):
             self._drag=event.position()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
+    def leaveEvent(self,event):
+        self.roi_hover=None
+        self.update()
+        super().leaveEvent(event)
+
     def mouseMoveEvent(self,event):
         if self.roi_start is not None:
             self.roi_end=event.position()
@@ -754,6 +789,9 @@ class SlideCanvas(QWidget):
             self._drag=event.position()
             self.center-=self.inverse_vector(delta/self.zoom)
             self.refresh()
+        elif self.reader is not None and self.roi_mode in ("pixels","micrometres"):
+            self.roi_hover=event.position()
+            self.update()
 
     def mouseReleaseEvent(self,event):
         if event.button()==Qt.MouseButton.LeftButton and self.roi_start is not None:
@@ -1570,12 +1608,20 @@ class MainWindow(QMainWindow):
         bar.setObjectName("bioslide_browse")
         bar.setMovable(False)
         self.addToolBar(bar)
+        bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        bar.setIconSize(QSize(16,16))
+        standard=QStyle.StandardPixmap
+        browse_icons={"打开":standard.SP_DialogOpenButton,
+                      "打开文件夹":standard.SP_DirOpenIcon,
+                      "适应窗口":standard.SP_TitleBarMaxButton,
+                      "方向复位":standard.SP_BrowserReload}
         for title,callback in (("打开",self.open_dialog),("打开文件夹",self.open_folder),("合成演示",self.demo),
                 ("适应窗口",self.canvas.fit),("100% 像素",self.canvas.native_zoom),
                 ("放大",lambda:self.zoom_center(1.25)),("缩小",lambda:self.zoom_center(.8)),
                 ("水平翻转",lambda:self.canvas.toggle_flip("x")),("垂直翻转",lambda:self.canvas.toggle_flip("y")),
                 ("方向复位",self.canvas.reset_orientation)):
             action=QAction(title,self)
+            if title in browse_icons:action.setIcon(self.style().standardIcon(browse_icons[title]))
             action.triggered.connect(callback)
             bar.addAction(action)
             if title in DEFAULT_KEYS:
@@ -1654,7 +1700,10 @@ class MainWindow(QMainWindow):
         self.brightfield_panel=BrightfieldPanel()
         self.brightfield_panel.changed.connect(self.apply_brightfield)
         bdock=QDockWidget("明场调色",self)
-        bdock.setWidget(self.brightfield_panel)
+        self.brightfield_scroll=QScrollArea()
+        self.brightfield_scroll.setWidgetResizable(True)
+        self.brightfield_scroll.setWidget(self.brightfield_panel)
+        bdock.setWidget(self.brightfield_scroll)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,bdock)
         self.tabifyDockWidget(fdock,bdock)
         self.roi_panel=ROIPanel(self.canvas)
@@ -1712,15 +1761,27 @@ class MainWindow(QMainWindow):
         quick=QToolBar("常用科研操作",self)
         quick.setObjectName("bioslide_quick")
         quick.setMovable(False)
+        quick.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        quick.setIconSize(QSize(16,16))
         self.addToolBarBreak()
         self.addToolBar(quick)
+        self.quick_modes={}
+        quick_icons={"导出ROI":standard.SP_DialogSaveButton,
+                     "调色":standard.SP_FileDialogDetailedView}
         for title,callback in (("浏览",lambda:self.quick_roi_mode("pan")),
                                ("框选ROI",lambda:self.quick_roi_mode("free")),
                                ("固定尺寸ROI",lambda:self.quick_roi_mode("pixels")),
                                ("导出ROI",self.export_roi),
                                ("调色",self.show_color_panel)):
             action=quick.addAction(title);action.triggered.connect(callback)
+            if title in quick_icons:action.setIcon(self.style().standardIcon(quick_icons[title]))
             if title=="导出ROI":quick.widgetForAction(action).setProperty("role","primary")
+            mode={"浏览":"pan","框选ROI":"free","固定尺寸ROI":"pixels"}.get(title)
+            if mode:
+                action.setCheckable(True)
+                self.quick_modes[mode]=action
+        self.roi_panel.mode.currentIndexChanged.connect(self.sync_quick_mode)
+        self.sync_quick_mode()
         quick.addSeparator()
         quick.addWidget(QLabel("旋转"))
         self.rotation_slider=QSlider(Qt.Orientation.Horizontal)
@@ -1825,9 +1886,16 @@ class MainWindow(QMainWindow):
         self._compact_state=None
         self.restoreState(self._normal_layout)
 
+    def sync_quick_mode(self,*args):
+        mode=self.roi_panel.mode.currentData()
+        if mode=="micrometres":mode="pixels"
+        for key,action in self.quick_modes.items():
+            action.setChecked(key==mode)
+
     def quick_roi_mode(self,mode):
         if self.compact_action.isChecked():self.compact_action.setChecked(False)
         self.roi_panel.mode.setCurrentIndex(self.roi_panel.mode.findData(mode))
+        self.sync_quick_mode()
         if mode!="pan":
             self._roi_dock.show();self._roi_dock.raise_()
             self.roi_scroll.ensureWidgetVisible(self.roi_panel.mode)
@@ -2665,10 +2733,27 @@ class MainWindow(QMainWindow):
             raise OSError("结果索引保存失败")
 
     def set_result_opacity(self):
-        value,ok=QInputDialog.getInt(self,"Mask显示透明度","叠加不透明度（%）",round(self.result_opacity*100),0,100)
-        if ok:
+        original=self.result_opacity
+        dialog=QDialog(self);dialog.setWindowTitle("Mask显示透明度")
+        layout=QVBoxLayout(dialog)
+        layout.addWidget(QLabel("拖动滑条预览叠加效果；仅改变显示，不改变定量结果。"))
+        row=QHBoxLayout()
+        slider=QSlider(Qt.Orientation.Horizontal);slider.setRange(0,100)
+        slider.setValue(round(original*100))
+        number=QLabel(f"{slider.value()}%")
+        row.addWidget(slider,1);row.addWidget(number);layout.addLayout(row)
+        def preview(value):
+            number.setText(f"{value}%")
             self.result_opacity=value/100
             self.canvas.result_opacity=self.result_opacity
+            self.canvas.update()
+        slider.valueChanged.connect(preview)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:
+            self.result_opacity=original
+            self.canvas.result_opacity=original
             self.canvas.update()
 
     def clear_result_overlay(self):
