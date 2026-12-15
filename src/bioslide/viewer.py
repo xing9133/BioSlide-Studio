@@ -2442,8 +2442,10 @@ class MainWindow(QMainWindow):
         self.tabifyDockWidget(fdock,rdock)
         fdock.raise_()
         self.navigator=Navigator(self.canvas)
+        self._floating_nav=None
         nav_panel=QWidget()
         nav_layout=QVBoxLayout(nav_panel)
+        self._nav_home=nav_layout
         nav_layout.setContentsMargins(0,2,0,0);nav_layout.setSpacing(4)
         nav_title=QLabel("全景导航 · 点击定位")
         nav_title.setStyleSheet("font-weight:600; color:#526477;")
@@ -2465,6 +2467,7 @@ class MainWindow(QMainWindow):
         self._fluorescence_dock=fdock
         self._brightfield_dock=bdock
         self._compact_state=None
+        self._fullscreen_state=None
         self.canvas.changed.connect(self.update_status)
         self.canvas.rois_changed.connect(self.refresh_current_slide_summary)
         self.canvas.error.connect(lambda msg:self.statusBar().showMessage(msg))
@@ -2555,6 +2558,32 @@ class MainWindow(QMainWindow):
         self.refresh_slide_list()
         QTimer.singleShot(0,self.initialize_rail_sizes)
         self._normal_layout=self.saveState()
+        self._workspace_bars=(bar,magbar,quick)
+        self.fullscreen_action=view_menu.addAction("全屏浏览（F11）")
+        self.fullscreen_action.setCheckable(True)
+        self.fullscreen_action.setShortcut(QKeySequence("F11"))
+        self.fullscreen_action.toggled.connect(self.toggle_fullscreen_view)
+        # Keep the shortcut active even when the menubar is hidden.
+        self.addAction(self.fullscreen_action)
+        self.exit_fullscreen_action=QAction(self)
+        self.exit_fullscreen_action.setShortcut(QKeySequence("Escape"))
+        self.exit_fullscreen_action.triggered.connect(lambda:self.fullscreen_action.setChecked(False))
+        self.exit_fullscreen_action.setEnabled(False)
+        self.addAction(self.exit_fullscreen_action)
+        self.floating_nav_action=view_menu.addAction("悬浮全景导航")
+        self.floating_nav_action.setCheckable(True)
+        self.floating_nav_action.toggled.connect(self.toggle_floating_navigator)
+        self.remember_layout_action=view_menu.addAction("记住工作区布局")
+        self.remember_layout_action.setCheckable(True)
+        self.remember_layout_action.setChecked(self.settings.value("workspace/remember",False,type=bool))
+        self.remember_layout_action.toggled.connect(self.remember_layout_changed)
+        self.slim_toolbar_action=view_menu.addAction("精简顶部工具栏")
+        self.slim_toolbar_action.setCheckable(True)
+        self.slim_toolbar_action.toggled.connect(self.set_slim_toolbar)
+        advanced=view_menu.addMenu("浏览辅助操作")
+        for title,callback in (("合成演示",self.demo),("放大",lambda:self.zoom_center(1.25)),("缩小",lambda:self.zoom_center(.8)),("水平翻转",lambda:self.canvas.toggle_flip("x")),("垂直翻转",lambda:self.canvas.toggle_flip("y")),("方向复位",self.canvas.reset_orientation)):
+            advanced.addAction(title,callback)
+        QTimer.singleShot(0,self.restore_workspace_preferences)
         project_menu=self.menuBar().addMenu("科研项目")
         for title,callback in (("保存项目为…",self.save_project_file),
                                ("打开项目（合并清单）…",self.open_project_file),
@@ -2697,6 +2726,84 @@ class MainWindow(QMainWindow):
             for panel in self._work_docks[1:]:panel.hide()
         self.sync_right_toggle()
 
+    def toggle_floating_navigator(self,enabled):
+        if enabled and self._floating_nav is None:
+            dialog=QDialog(self,Qt.WindowType.Tool)
+            dialog.setWindowTitle("全景导航 · 点击定位")
+            dialog.resize(240,210)
+            layout=QVBoxLayout(dialog);layout.setContentsMargins(5,5,5,5)
+            self._nav_home.removeWidget(self.navigator)
+            layout.addWidget(self.navigator)
+            self.navigator.setMaximumHeight(16777215)
+            self.navigator.show()
+            self._floating_nav=dialog
+            dialog.finished.connect(self.return_floating_navigator)
+            dialog.show()
+        elif not enabled and self._floating_nav is not None:
+            self.return_floating_navigator()
+
+    def return_floating_navigator(self,*args):
+        dialog=self._floating_nav
+        if dialog is None:return
+        self._floating_nav=None
+        dialog.layout().removeWidget(self.navigator)
+        self._nav_home.insertWidget(1,self.navigator)
+        self.navigator.setMaximumHeight(240)
+        self.navigator.show()
+        old=self.floating_nav_action.blockSignals(True)
+        self.floating_nav_action.setChecked(False)
+        self.floating_nav_action.blockSignals(old)
+        dialog.hide();dialog.deleteLater()
+
+    def toggle_fullscreen_view(self,enabled):
+        if enabled:
+            self._fullscreen_state=(self.saveState(),self.menuBar().isVisible(),self.statusBar().isVisible(),self.isMaximized())
+            for panel in self._work_docks:panel.hide()
+            for bar in self._workspace_bars:bar.hide()
+            self.menuBar().hide();self.statusBar().hide()
+            self.showFullScreen()
+            self.exit_fullscreen_action.setEnabled(True)
+            self.canvas.setFocus()
+        elif self._fullscreen_state is not None:
+            state,menu,status,maximized=self._fullscreen_state
+            self._fullscreen_state=None
+            self.exit_fullscreen_action.setEnabled(False)
+            if maximized:self.showMaximized()
+            else:self.showNormal()
+            self.restoreState(state)
+            self.menuBar().setVisible(menu);self.statusBar().setVisible(status)
+            self.sync_right_toggle()
+
+    def set_slim_toolbar(self,enabled):
+        # Keep file opening and ROI actions visible; wheel/zoom/rotation remain in quick bar.
+        for action in self._workspace_bars[0].actions():
+            if action.text() in ("合成演示","放大","缩小","水平翻转","垂直翻转","方向复位"):
+                action.setVisible(not enabled)
+
+    def remember_layout_changed(self,enabled):
+        self.settings.setValue("workspace/remember",enabled)
+        if not enabled:
+            self.settings.remove("workspace/state-v2")
+            self.settings.remove("workspace/geometry-v2")
+
+    def restore_workspace_preferences(self):
+        if not self.remember_layout_action.isChecked():return
+        geometry=self.settings.value("workspace/geometry-v2")
+        state=self.settings.value("workspace/state-v2")
+        if geometry is not None:self.restoreGeometry(geometry)
+        if state is not None:self.restoreState(state)
+        self.slim_toolbar_action.setChecked(self.settings.value("workspace/slim",False,type=bool))
+        self.sync_right_toggle()
+
+    def save_workspace_preferences(self):
+        if not self.remember_layout_action.isChecked():return
+        if self.fullscreen_action.isChecked():self.fullscreen_action.setChecked(False)
+        state=self._compact_state if self._compact_state is not None else self.saveState()
+        self.settings.setValue("workspace/state-v2",state)
+        self.settings.setValue("workspace/geometry-v2",self.saveGeometry())
+        self.settings.setValue("workspace/slim",self.slim_toolbar_action.isChecked())
+        self.settings.sync()
+
     def set_compact_view(self,enabled):
         if enabled:
             if self._compact_state is None:self._compact_state=self.saveState()
@@ -2706,6 +2813,9 @@ class MainWindow(QMainWindow):
             self.restoreState(state)
 
     def reset_workspace(self):
+        self.fullscreen_action.setChecked(False)
+        self.floating_nav_action.setChecked(False)
+        self.slim_toolbar_action.setChecked(False)
         self.compact_action.setChecked(False)
         self._compact_state=None
         self.restoreState(self._normal_layout)
@@ -4609,6 +4719,8 @@ class MainWindow(QMainWindow):
         if self.canvas.external_read:
             event.ignore()
             self.statusBar().showMessage("请先完成或取消当前读取操作",5000);return
+        self.save_workspace_preferences()
+        self.return_floating_navigator()
         self.recovery_timer.stop()
         self.autosave_project(closing=True)
         self.save_active_view()
