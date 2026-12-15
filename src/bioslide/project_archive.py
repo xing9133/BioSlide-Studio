@@ -79,12 +79,16 @@ def validate_project(obj):
         raise ValueError("项目内存在重复切片路径")
     return entries
 
-def save_project(path,entries):
+def project_bytes(entries):
     obj={"format":"bioslide-project","version":1,"slides":list(entries)}
     validate_project(obj)
     raw=json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False).encode("utf-8")
     if len(raw)>MAX_BYTES:
         raise ValueError("项目超过64 MiB")
+    return raw
+
+def save_project(path,entries):
+    raw=project_bytes(entries)
     with Path(path).open("xb") as f:
         f.write(raw)
 

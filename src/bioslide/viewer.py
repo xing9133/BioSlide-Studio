@@ -1268,6 +1268,15 @@ class MainWindow(QMainWindow):
         self.batch_pending={}
         self.settings=settings if settings is not None else QSettings('BioSlideStudio','BioSlideStudio')
         self.remember_views=self.settings.value('remember_views',False,type=bool)
+        from PySide6.QtCore import QStandardPaths
+        from .project_recovery import Recovery
+        base=QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
+        self.recovery=Recovery(Path(base)/'BioSlideStudio'/'recovery')
+        self.recovery_enabled=self.settings.value('project_recovery_enabled',True,type=bool)
+        self.recovery_timer=QTimer(self)
+        self.recovery_timer.setInterval(60000)
+        self.recovery_timer.timeout.connect(self.autosave_project)
+        self.recovery_timer.start()
         self.shortcut_actions={}
         bar=QToolBar("切片浏览")
         bar.setMovable(False)
@@ -1391,6 +1400,11 @@ class MainWindow(QMainWindow):
                                ("重新关联项目切片…",self.relink_project_file)):
             action=project_menu.addAction(title)
             action.triggered.connect(callback)
+        action=project_menu.addAction("本机自动恢复快照（每60秒）")
+        action.setCheckable(True);action.setChecked(self.recovery_enabled)
+        action.toggled.connect(self.toggle_recovery)
+        action=project_menu.addAction("打开恢复快照…")
+        action.triggered.connect(self.open_recovery)
         measurement_menu=self.menuBar().addMenu("测量")
         for title,callback in (("直线距离",lambda:self.choose_measurement_mode("measure-line")),
                                ("多边形面积 / 周长",lambda:self.choose_measurement_mode("measure-polygon")),
@@ -1757,6 +1771,33 @@ class MainWindow(QMainWindow):
             if refs:
                 entries[i]={**entries[i],"result_receipts":refs}
         return entries
+
+    def toggle_recovery(self,enabled):
+        self.recovery_enabled=bool(enabled)
+        self.settings.setValue("project_recovery_enabled",self.recovery_enabled)
+        self.settings.sync()
+
+    def autosave_project(self,closing=False):
+        if not self.recovery_enabled or not (self.file_paths or self.project_pending):
+            return
+        if self._restoring_rois or self.canvas.external_read or (not closing and QApplication.activeModalWidget() is not None):
+            return
+        try:
+            entries=self.project_entries()
+            if self.recovery.save(entries):
+                self.statusBar().showMessage("本机恢复快照已保存（不覆盖手动项目）",3500)
+        except Exception as exc:
+            self.statusBar().showMessage("自动恢复快照未更新，保留上一有效版本："+str(exc),10000)
+
+    def open_recovery(self):
+        path,_=QFileDialog.getOpenFileName(self,"选择恢复快照",str(self.recovery.folder),"BioSlide 项目 (*.bioslide)")
+        if not path:return
+        try:
+            entries=project.load_project(path)
+            # Explicit restore, same conflict protections as an ordinary project.
+            missing=self.import_project_entries(entries)
+            self.statusBar().showMessage(f"恢复清单已载入；{missing} 张路径缺失。逐张打开核对。",10000)
+        except Exception as exc:QMessageBox.warning(self,"恢复失败",str(exc))
 
     def save_project_file(self):
         try:
@@ -3152,6 +3193,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self,"无法读取文件夹",str(exc))
 
     def closeEvent(self,event):
+        self.recovery_timer.stop()
+        self.autosave_project(closing=True)
         self.save_active_view()
         self._restoring_rois=True
         self.canvas.shutdown()

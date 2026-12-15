@@ -26,8 +26,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: python -m pip install -e .
-      - run: python scripts/image_layout_fixture.py integration-figure
+      - run: python -m pip install -e '.[openslide]'
+      - run: python scripts/fetch_test_samples.py svs
+      - run: python scripts/image_layout_fixture.py integration-figure test-data/svs/CMU-1-Small-Region.svs
       - run: npm install --no-save playwright
       - run: npx playwright install --with-deps chromium
       - name: Run actual matrix and main editor
@@ -36,3 +37,9 @@ jobs:
           for i in $(seq 1 20); do curl -fsS http://127.0.0.1:8765/matrix.html >/dev/null && break; sleep 1; done
           node scripts/image_layout_browser.cjs integration-figure/figure/assay-matrix.json
           node scripts/image_layout_browser.cjs integration-figure/overview/assay-matrix.json
+          node scripts/image_layout_browser.cjs integration-figure/real-svs/assay-matrix.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-svs-overview-review
+          path: integration-figure/real-svs/
+          if-no-files-found: error

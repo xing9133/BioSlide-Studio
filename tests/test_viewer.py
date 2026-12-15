@@ -769,3 +769,24 @@ def test_free_measurement_gui_and_project(app,tmp_path):
         assert len(other.canvas.measurements)==2
         assert metrics(other.canvas.measurements[1],other.canvas.reader.info)["area_px2"]==100
     finally:other.close()
+
+
+def test_project_recovery_snapshot(app,tmp_path):
+    from PySide6.QtCore import QSettings
+    from bioslide.project_recovery import Recovery
+    w=MainWindow(settings=QSettings(str(tmp_path/"prefs.ini"),QSettings.Format.IniFormat))
+    w.recovery=Recovery(tmp_path/"recovery")
+    try:
+        path=tmp_path/"unopened.tif";path.write_bytes(b"fixture")
+        w.add_paths([path])
+        w.autosave_project()
+        assert w.recovery.read()[0]["archive"] is None
+        before=w.recovery.path.read_bytes()
+        w.toggle_recovery(False)
+        other=tmp_path/"other.tif";other.write_bytes(b"fixture")
+        w.add_paths([other]);w.autosave_project()
+        assert w.recovery.path.read_bytes()==before
+        w.toggle_recovery(True)
+        w.autosave_project()
+        assert len(w.recovery.read())==2
+    finally:w.close()
