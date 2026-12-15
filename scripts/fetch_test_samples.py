@@ -3,6 +3,8 @@ import hashlib
 from pathlib import Path
 import urllib.request
 import sys
+import time
+import http.client
 
 ROOT=Path("test-data")
 VSI="https://downloads.openmicroscopy.org/images/CellSens/zenodo-17590655/"
@@ -14,7 +16,7 @@ FILES={
         (VSI+"COPYING","vsi/COPYING",18652,None)],
  "svs":[(SVS,"svs/CMU-1-Small-Region.svs",None,"ed92d5a9f2e86df67640d6f92ce3e231419ce127131697fbbce42ad5e002c8a7")]
 }
-def fetch(url,rel,size,digest):
+def fetch_once(url,rel,size,digest):
     path=ROOT/rel
     path.parent.mkdir(parents=True,exist_ok=True)
     temp=path.with_suffix(path.suffix+".part")
@@ -34,6 +36,16 @@ def fetch(url,rel,size,digest):
         print(rel,total,h.hexdigest())
     finally:
         temp.unlink(missing_ok=True)
+
+def fetch(*spec):
+    for attempt in range(4):
+        try:
+            return fetch_once(*spec)
+        except (OSError,ValueError,http.client.HTTPException) as exc:
+            print(f"fixture attempt {attempt+1}: {exc}",flush=True)
+            if attempt==3:
+                raise
+            time.sleep(2**attempt)
 
 if __name__=="__main__":
     for spec in FILES[sys.argv[1]]:

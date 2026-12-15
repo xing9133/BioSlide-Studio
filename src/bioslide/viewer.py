@@ -12,6 +12,7 @@ from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPolygonF, QPen, QK
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
     QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox, QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QColorDialog)
 from .cache import TileCache
+from .display_recipe import BrightfieldStyle, adjust_rgb, make_recipe, parse_recipe
 from .fluorescence import default_styles, compose, ChannelStyle, sample_histogram
 from .reader import SyntheticReader, Region
 from .geometry import scale_bar
@@ -40,9 +41,10 @@ def preview_rgb(pixels):
     return np.ascontiguousarray(rgb.transpose(1,2,0))
 
 
-def read_preview(reader,region,channels,styles=None):
+def read_preview(reader,region,channels,styles=None,brightfield=None):
     if styles is None:
-        return preview_rgb(reader.read_region(region,channels))
+        rgb=preview_rgb(reader.read_region(region,channels))
+        return adjust_rgb(rgb,brightfield) if brightfield is not None and channels==(0,1,2) else rgb
     enabled=tuple(i for i,s in enumerate(styles) if s.enabled)
     if not enabled:
         return np.zeros((region.height,region.width,3),dtype=np.uint8)
@@ -69,6 +71,7 @@ class SlideCanvas(QWidget):
         self.zoom=1.0  # logical screen pixels per level-zero pixel
         self.channels=(0,)
         self.fluorescence=None
+        self.brightfield=None
         self.level=0
         self.cache=TileCache(max_bytes=64*1024**2,max_items=256)
         self.regions=()
@@ -99,6 +102,8 @@ class SlideCanvas(QWidget):
         if self.reader is not None:
             self.reader.close()
         self.reader=reader
+        self.fluorescence=None
+        self.brightfield=None
         self.channels=(0,)
         self.angle=0.0
         self.flip_x=False
@@ -204,6 +209,7 @@ class SlideCanvas(QWidget):
         self.fluorescence=None
         self._epoch+=1
         self._overview=None
+        self._stats=None
         self.cache.clear()
         self.refresh()
 
@@ -217,6 +223,16 @@ class SlideCanvas(QWidget):
         self.fluorescence=styles
         self._epoch+=1
         self._overview=None
+        self.cache.clear()
+        self.refresh()
+
+    def set_brightfield(self,style):
+        if style is not None and (self.reader is None or self.channels!=(0,1,2) or self.fluorescence is not None):
+            raise ValueError("明场调色需要RGB显示模式")
+        self.brightfield=style
+        self._epoch+=1
+        self._overview=None
+        self._stats=None
         self.cache.clear()
         self.refresh()
 
@@ -342,7 +358,7 @@ class SlideCanvas(QWidget):
         if self._job[0]=="histogram":
             self._future=self._executor.submit(sample_histogram,reader,region)
         else:
-            self._future=self._executor.submit(read_preview,reader,region,channels,self.fluorescence)
+            self._future=self._executor.submit(read_preview,reader,region,channels,self.fluorescence,self.brightfield)
 
     def paintEvent(self,event):
         p=QPainter(self)
@@ -701,6 +717,19 @@ class FluorescencePanel(QWidget):
         elif auto:
             self.sample_note.setText("采样强度恒定；保持原窗口。")
 
+    def restore_styles(self,styles,enabled):
+        self.styles=tuple(styles)
+        for i,(check,_) in enumerate(self.rows):
+            check.blockSignals(True)
+            check.setChecked(self.styles[i].enabled)
+            check.blockSignals(False)
+            self.update_color(i)
+        self.mode.blockSignals(True)
+        self.mode.setChecked(enabled)
+        self.mode.blockSignals(False)
+        self.load_window()
+        self.emit_styles()
+
     def emit_styles(self,*args):
         self.changed.emit(self.styles if self.mode.isChecked() else None)
 
@@ -743,6 +772,57 @@ class FluorescencePanel(QWidget):
         self.emit_styles()
 
 
+class BrightfieldPanel(QWidget):
+    changed=Signal(object)
+    FIELDS=(("brightness","亮度",-1.,1.),("contrast","对比度",0.,3.),
+            ("saturation","饱和度",0.,3.),("hue","色相（°）",-180.,180.),
+            ("temperature","冷暖",-1.,1.),("tint","绿/品红",-1.,1.),
+            ("gamma","Gamma",.1,5.))
+    def __init__(self):
+        super().__init__()
+        layout=QVBoxLayout(self)
+        self.mode=QCheckBox("启用明场调色")
+        self.mode.toggled.connect(self.apply)
+        layout.addWidget(self.mode)
+        form=QFormLayout()
+        self.controls={}
+        for name,title,lo,hi in self.FIELDS:
+            box=QDoubleSpinBox()
+            box.setRange(lo,hi)
+            box.setDecimals(2)
+            box.setSingleStep(.05 if name!="hue" else 5)
+            self.controls[name]=box
+            form.addRow(title,box)
+        layout.addLayout(form)
+        apply=QPushButton("应用")
+        apply.clicked.connect(self.apply)
+        layout.addWidget(apply)
+        reset=QPushButton("复位")
+        reset.clicked.connect(lambda:self.restore(BrightfieldStyle(),False))
+        layout.addWidget(reset)
+        note=QLabel("仅RGB显示；非染色归一化或定量校准。")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        layout.addStretch()
+        self.restore(BrightfieldStyle(),False)
+        self.setEnabled(False)
+
+    def style(self):
+        return BrightfieldStyle(**{name:box.value() for name,box in self.controls.items()})
+
+    def restore(self,style,enabled,emit=True):
+        self.mode.blockSignals(True)
+        self.mode.setChecked(enabled)
+        self.mode.blockSignals(False)
+        for name,box in self.controls.items():
+            box.setValue(getattr(style,name))
+        if emit:
+            self.apply()
+
+    def apply(self,*args):
+        self.changed.emit(self.style() if self.mode.isChecked() else None)
+
+
 class MainWindow(QMainWindow):
     def __init__(self,settings=None):
         super().__init__()
@@ -756,6 +836,8 @@ class MainWindow(QMainWindow):
         self.file_options={}
         self.states={}
         self.file_paths=set()
+        self.display_states={}
+        self.batch_pending={}
         self.settings=settings if settings is not None else QSettings('BioSlideStudio','BioSlideStudio')
         self.remember_views=self.settings.value('remember_views',False,type=bool)
         self.shortcut_actions={}
@@ -837,6 +919,13 @@ class MainWindow(QMainWindow):
         fdock.setMinimumWidth(230)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,fdock)
         self.splitDockWidget(dock,fdock,Qt.Orientation.Vertical)
+        self.brightfield_panel=BrightfieldPanel()
+        self.brightfield_panel.changed.connect(self.apply_brightfield)
+        bdock=QDockWidget("明场调色",self)
+        bdock.setWidget(self.brightfield_panel)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,bdock)
+        self.tabifyDockWidget(fdock,bdock)
+        fdock.raise_()
         self.navigator=Navigator(self.canvas)
         navdock=QDockWidget("导航",self)
         navdock.setWidget(self.navigator)
@@ -850,6 +939,81 @@ class MainWindow(QMainWindow):
         prefs=menu.addAction("快捷键与鼠标")
         prefs.triggered.connect(self.edit_preferences)
         self.load_preferences()
+        color_menu=self.menuBar().addMenu("调色方案")
+        for title,callback in (("保存当前方案",self.export_recipe),("导入并应用方案",self.import_recipe),
+                               ("同步至列表内切片",self.sync_batch),("清除待同步任务",self.clear_batch)):
+            action=color_menu.addAction(title)
+            action.triggered.connect(callback)
+
+    def current_recipe(self):
+        r=self.canvas.reader
+        if r is None:
+            return None
+        if self.canvas.fluorescence is not None:
+            return make_recipe(r.info,"fluorescence",self.canvas.fluorescence)
+        if self.canvas.brightfield is not None and self.canvas.channels==(0,1,2):
+            return make_recipe(r.info,"brightfield",self.canvas.brightfield)
+        return None
+
+    def apply_recipe(self,record):
+        if self.canvas.reader is None:
+            raise ValueError("请先打开切片")
+        kind,style=parse_recipe(record,self.canvas.reader.info)
+        if kind=="fluorescence":
+            if not self.fluorescence_panel.isEnabled():
+                raise ValueError("当前切片不支持荧光模式")
+            self.fluorescence_panel.restore_styles(style,True)
+        else:
+            if not self.brightfield_panel.isEnabled():
+                raise ValueError("当前切片不支持明场RGB模式")
+            self.brightfield_panel.restore(style,True)
+
+    def export_recipe(self):
+        import json
+        record=self.current_recipe()
+        if record is None:
+            self.statusBar().showMessage("请先启用并应用调色模式",5000)
+            return
+        path,_=QFileDialog.getSaveFileName(self,"保存调色方案","","JSON (*.json)")
+        if path:
+            try:
+                Path(path).write_text(json.dumps(record,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf-8")
+            except (OSError,ValueError) as exc:
+                QMessageBox.warning(self,"保存失败",str(exc))
+
+    def import_recipe(self):
+        import json
+        path,_=QFileDialog.getOpenFileName(self,"导入调色方案","","JSON (*.json)")
+        if path:
+            try:
+                with open(path,"rb") as f:
+                    raw=f.read(256*1024+1)
+                if len(raw)>256*1024:
+                    raise ValueError("调色方案超过大小限制")
+                self.apply_recipe(json.loads(raw))
+            except (OSError,ValueError,TypeError,KeyError) as exc:
+                QMessageBox.warning(self,"方案不兼容",str(exc))
+
+    def queue_batch(self):
+        record=self.current_recipe()
+        if record is None:
+            return 0
+        for path in self.file_paths:
+            if path!=self.active_path:
+                self.batch_pending[path]=record
+        return len(self.batch_pending)
+
+    def sync_batch(self):
+        if self.current_recipe() is None:
+            self.statusBar().showMessage("请先启用并应用调色模式",5000)
+            return
+        if QMessageBox.question(self,"同步调色","将当前固定参数同步到列表内其他切片；打开时核对通道、顺序和位深。请确认采集条件一致。")==QMessageBox.StandardButton.Yes:
+            count=self.queue_batch()
+            self.statusBar().showMessage(f"{count} 张切片待打开时同步",5000)
+
+    def clear_batch(self):
+        self.batch_pending.clear()
+        self.statusBar().showMessage("已清除待同步任务",4000)
 
     def load_preferences(self):
         keys={name:str(self.settings.value("keys/"+name,key)) for name,key in DEFAULT_KEYS.items()}
@@ -922,6 +1086,7 @@ class MainWindow(QMainWindow):
             return
         state=self.canvas.view_state()
         self.states[self.active_path]=state
+        self.display_states[self.active_path]=self.current_recipe()
         if self.remember_views:
             import hashlib,json
             key=hashlib.sha256(self.active_path.encode("utf-8")).hexdigest()
@@ -1023,15 +1188,32 @@ class MainWindow(QMainWindow):
         names=tuple(n.lower() for n in reader.info.channels)
         allowed=names[:3]!=("red","green","blue") and not getattr(reader,"pixel_semantics","").startswith("decoded-rgba")
         self.fluorescence_panel.configure(reader.info.channels,reader.info.dtype,allowed)
+        self.brightfield_panel.restore(BrightfieldStyle(),False,emit=False)
+        self.brightfield_panel.setEnabled(names[:3]==("red","green","blue") and self.canvas.channels==(0,1,2))
+        record=self.batch_pending.pop(path_key,None) or self.display_states.get(path_key)
+        recipe_error=None
+        if record is not None:
+            try:
+                self.apply_recipe(record)
+            except (ValueError,TypeError,KeyError) as exc:
+                recipe_error=str(exc)
         self.angle_box.blockSignals(True)
         self.angle_box.setValue(self.canvas.angle)
         self.angle_box.blockSignals(False)
         self.navigator.rebuild()
         self.sync_magnification(force=True)
         self.update_status()
+        if recipe_error:
+            self.statusBar().showMessage("未应用调色方案："+recipe_error,8000)
 
     def demo(self):
         self.attach(SyntheticReader(width=4096,height=3072),"合成数据（非真实组织）")
+
+    def apply_brightfield(self,style):
+        if self.canvas.reader is None:
+            return
+        self.canvas.set_brightfield(style)
+        self.navigator.rebuild()
 
     def apply_fluorescence(self,styles):
         if self.canvas.reader is not None:
@@ -1042,6 +1224,9 @@ class MainWindow(QMainWindow):
     def channel_changed(self,index):
         if index>=0 and self.canvas.reader is not None:
             self.canvas.set_channels(self.channel_box.itemData(index))
+            names=tuple(n.lower() for n in self.canvas.reader.info.channels)
+            self.brightfield_panel.setEnabled(names[:3]==("red","green","blue") and self.canvas.channels==(0,1,2))
+            self.canvas.set_brightfield(self.brightfield_panel.style() if self.brightfield_panel.isEnabled() and self.brightfield_panel.mode.isChecked() else None)
             self.navigator.rebuild()
 
     def update_status(self):

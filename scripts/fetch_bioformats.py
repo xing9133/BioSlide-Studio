@@ -1,5 +1,6 @@
 """CI-only official JAR download, retry and structural validation."""
 import os
+import http.client
 from pathlib import Path
 import time
 import urllib.request
@@ -27,7 +28,7 @@ def main():
                     raise ValueError("JAR archive integrity check failed")
             temp.replace(dest)
             return
-        except (OSError,ValueError,zipfile.BadZipFile) as exc:
+        except (OSError,ValueError,zipfile.BadZipFile,http.client.HTTPException) as exc:
             print(f"attempt {attempt+1}: {exc}",flush=True)
             if attempt==3:
                 raise

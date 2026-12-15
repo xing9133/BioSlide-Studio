@@ -363,3 +363,66 @@ def test_fluorescence_window_and_histogram(app):
         assert panel.styles[0].high==65535 and panel.styles[0].gamma==1
     finally:
         w.close()
+
+
+def test_display_recipe_batch_and_switch(app,tmp_path):
+    from bioslide.reader import SlideReader,SlideInfo,Level
+    class Named(SyntheticReader):
+        def __init__(self,names):
+            super().__init__(width=128,height=128)
+            self.info=SlideInfo(self.info.levels,tuple(names),"uint16")
+    w=MainWindow()
+    w.show()
+    app.processEvents()
+    try:
+        a,b,c=[str(tmp_path/name) for name in ("a.tif","b.tif","c.tif")]
+        w.file_paths={a,b,c}
+        w.attach(Named(["DAPI","FITC"]),a,path_key=a)
+        panel=w.fluorescence_panel
+        panel.mode.setChecked(True)
+        panel.set_window(0,100,1000,1.5)
+        assert w.queue_batch()==2
+        w.attach(Named(["FITC","DAPI"]),c,path_key=c)
+        assert w.canvas.fluorescence is None
+        w.attach(Named(["DAPI","FITC"]),b,path_key=b)
+        assert w.canvas.fluorescence[0].high==1000
+        assert w.canvas.fluorescence[0].gamma==1.5
+        w.attach(Named(["DAPI","FITC"]),a,path_key=a)
+        assert w.canvas.fluorescence[0].high==1000
+        drain(w.canvas)
+    finally:
+        w.close()
+
+
+def test_rgb_display_recipe_gui(app,tmp_path):
+    path=tmp_path/"rgb.tif"
+    a=np.full((64,64,3),120,dtype=np.uint8)
+    tifffile.imwrite(path,a,photometric="rgb")
+    # Force known RGB metadata via a procedural reader; TIFF metadata mapping
+    # is tested independently by existing TIFF reader tests.
+    from bioslide.reader import SlideReader,SlideInfo,Level
+    class RGB(SlideReader):
+        def __init__(self):
+            super().__init__(SlideInfo((Level(64,64),),("Red","Green","Blue"),"uint8"))
+        def _read_region(self,r,channels):
+            return np.full((len(channels),r.height,r.width),120,dtype=np.uint8)
+    w=MainWindow()
+    w.show()
+    app.processEvents()
+    try:
+        w.attach(RGB(),"synthetic RGB")
+        p=w.brightfield_panel
+        assert p.isEnabled()
+        p.controls["brightness"].setValue(.1)
+        p.mode.setChecked(True)
+        drain(w.canvas)
+        r=w.canvas.regions[0]
+        assert (w.canvas.cache.get((r,(0,1,2)))==146).all()
+        recipe=w.current_recipe()
+        w.attach(RGB(),"second RGB")
+        assert w.canvas.brightfield is None
+        w.apply_recipe(recipe)
+        drain(w.canvas)
+        assert w.canvas.brightfield.brightness==.1
+    finally:
+        w.close()
