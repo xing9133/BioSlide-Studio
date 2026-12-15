@@ -36,6 +36,54 @@ from .open_slide import open_slide, select_backend, BIOFORMATS, OPENSLIDE, TIFF
 TILE=256
 MAX_VISIBLE=192
 
+# Independent Qt visual system; inspired by the companion workstation's
+# navy/teal hierarchy, without importing its toolkit or code.
+WORKSPACE_STYLE = """
+QMainWindow { background:#f3f6fa; }
+QWidget { color:#182b41; }
+QMenuBar { background:#14263b; color:#eef5fa; padding:3px 7px; }
+QMenuBar::item { background:transparent; padding:5px 9px; border-radius:4px; }
+QMenuBar::item:selected { background:#28465d; }
+QMenu { background:white; color:#182b41; border:1px solid #dbe3ec; padding:4px; }
+QMenu::item { padding:6px 24px 6px 10px; }
+QMenu::item:selected { background:#d9edf0; color:#123b43; }
+QToolBar { background:#ffffff; border:0; border-bottom:1px solid #dbe3ec; spacing:3px; padding:3px 6px; }
+QToolBar::separator { background:#dbe3ec; width:1px; margin:3px 4px; }
+QToolButton { background:transparent; border:1px solid transparent; border-radius:5px; padding:4px 6px; }
+QToolButton:hover { background:#e8f1f4; border-color:#cee1e5; }
+QToolButton:pressed,QToolButton:checked { background:#d9edf0; color:#086d75; }
+QPushButton { background:#ffffff; border:1px solid #cdd8e4; border-radius:5px; padding:5px 7px; }
+QPushButton:hover { background:#e8f1f4; border-color:#9abfc5; }
+QPushButton:pressed { background:#d9edf0; }
+QPushButton[role="primary"],QToolButton[role="primary"] { background:#087e86; border:1px solid #087e86; color:white; font-weight:600; }
+QPushButton[role="primary"]:hover,QToolButton[role="primary"]:hover { background:#096b73; }
+QPushButton:disabled,QToolButton:disabled { color:#94a3b8; }
+QDockWidget { font-weight:600; color:#182b41; }
+QDockWidget::title { background:#e6edf5; padding:7px 8px; border-bottom:1px solid #dbe3ec; }
+QDockWidget#bioslide_slides::title,QDockWidget#bioslide_navigator::title { background:#14263b; color:white; }
+QDockWidget#bioslide_slides QListWidget { background:#1c3248; color:#e6eff8; border:0; }
+QDockWidget#bioslide_slides QListWidget::item { padding:8px 5px; }
+QDockWidget#bioslide_slides QListWidget::item:selected { background:#087e86; color:white; }
+QDockWidget#bioslide_slides QListWidget::item:hover { background:#28465d; }
+QMainWindow::separator { background:#dbe3ec; width:5px; height:5px; }
+QMainWindow::separator:hover { background:#7cb8bf; }
+QTabBar::tab { background:#e6edf5; border:1px solid #dbe3ec; padding:6px 9px; color:#526477; }
+QTabBar::tab:selected { background:white; color:#087e86; border-bottom:2px solid #087e86; }
+QScrollArea { border:0; background:white; }
+QListWidget,QLineEdit,QDoubleSpinBox,QSpinBox,QComboBox,QKeySequenceEdit { background:white; border:1px solid #cdd8e4; border-radius:4px; selection-background-color:#cfe8ea; selection-color:#153b44; }
+QLineEdit,QDoubleSpinBox,QSpinBox,QComboBox,QKeySequenceEdit { padding:3px; }
+QLineEdit:focus,QDoubleSpinBox:focus,QComboBox:focus { border-color:#087e86; }
+QListWidget::item { padding:4px; }
+QListWidget::item:selected { background:#d9edf0; color:#153b44; }
+QSlider::groove:horizontal { height:5px; background:#dbe3ec; border-radius:2px; }
+QSlider::sub-page:horizontal { background:#087e86; border-radius:2px; }
+QSlider::handle:horizontal { background:#087e86; border:1px solid white; width:13px; margin:-5px 0; border-radius:7px; }
+QSlider::handle:horizontal:disabled { background:#9aabb8; }
+QStatusBar { background:#e8eef5; color:#526477; border-top:1px solid #dbe3ec; }
+QLabel#workspaceBrand { color:#087e86; font-weight:700; font-size:14px; padding:0 6px; }
+QLabel#workspaceHint { color:#64748b; }
+"""
+
 
 def preview_rgb(pixels):
     """Fixed dtype range, no per-tile auto-contrast; display only."""
@@ -1247,7 +1295,20 @@ class ROIPanel(QWidget):
         self.angle_box.setSuffix("°")
         form.addRow("宽度",self.width_box)
         form.addRow("高度",self.height_box)
-        form.addRow("原图方向",self.angle_box)
+        self.size_preset=QComboBox()
+        self.size_preset.addItem("常用方形尺寸…",None)
+        self.size_preset.activated.connect(self.apply_size_preset)
+        form.insertRow(0,"快捷尺寸",self.size_preset)
+        self.roi_angle_slider=QSlider(Qt.Orientation.Horizontal)
+        self.roi_angle_slider.setRange(-1800,1800)
+        self.roi_angle_slider.setSingleStep(10)
+        self.roi_angle_slider.valueChanged.connect(lambda n:self.angle_box.setValue(n/10))
+        self.angle_box.valueChanged.connect(self.sync_roi_angle)
+        angle_row=QHBoxLayout()
+        angle_row.addWidget(self.roi_angle_slider,1)
+        self.angle_box.setMaximumWidth(82)
+        angle_row.addWidget(self.angle_box)
+        form.addRow("原图方向",angle_row)
         layout.addWidget(self.fixed_parameters)
         self.note=QLabel("自由框选随当前视野方向；固定框按原图角度。")
         self.note.setWordWrap(True)
@@ -1324,6 +1385,7 @@ class ROIPanel(QWidget):
         self.detail.hide()
         self.details_toggle.toggled.connect(self.detail.setVisible)
         export=QPushButton("导出选中ROI…")
+        export.setProperty("role","primary")
         export.clicked.connect(self.export_requested.emit)
         layout.addWidget(export)
         batch=QPushButton("批量导出多个ROI…")
@@ -1338,11 +1400,28 @@ class ROIPanel(QWidget):
         canvas.rois_changed.connect(self.refresh_list)
         self.apply()
 
+    def sync_roi_angle(self,value):
+        old=self.roi_angle_slider.blockSignals(True)
+        self.roi_angle_slider.setValue(round(value*10))
+        self.roi_angle_slider.blockSignals(old)
+
+    def apply_size_preset(self,index):
+        value=self.size_preset.itemData(index)
+        if value is not None:
+            self.width_box.setValue(value)
+            self.height_box.setValue(value)
+
     def apply(self,*args):
         mode=self.mode.currentData()
         fixed=mode in ("pixels","micrometres")
         self.fixed_parameters.setVisible(fixed)
         unit="μm" if mode=="micrometres" else "px"
+        if fixed and getattr(self,"_preset_unit",None)!=unit:
+            self._preset_unit=unit
+            self.size_preset.clear()
+            self.size_preset.addItem("常用方形尺寸…",None)
+            for size in ((25,50,100,200,500,1000) if unit=="μm" else (128,256,512,1024,2048,4096)):
+                self.size_preset.addItem(f"{size} × {size} {unit}",size)
         for box in (self.width_box,self.height_box):box.setSuffix(" "+unit)
         self.note.setText({"pan":"拖动平移、滚轮缩放；选择裁剪模式后再框选。","free":"拖动矩形；位置和角度对应原图。","pixels":"点击中心，以像素固定宽高。","micrometres":"点击中心，需可信物理校准。","measure-line":"点击两点，Esc取消。","measure-polygon":"逐点点击，右键或Enter完成，Esc取消。"}[mode])
         for box in (self.width_box,self.height_box,self.angle_box):
@@ -1454,7 +1533,8 @@ class MainWindow(QMainWindow):
     def __init__(self,settings=None):
         super().__init__()
         self.setWindowTitle("BioSlide Studio · 研究预览")
-        self.resize(1100,720)
+        self.resize(1240,760)
+        self.setStyleSheet(WORKSPACE_STYLE)
         self.canvas=SlideCanvas()
         self.setCentralWidget(self.canvas)
         self.jar=os.environ.get("BIOSLIDE_BF_JAR")
@@ -1509,19 +1589,23 @@ class MainWindow(QMainWindow):
         self.angle_box.setDecimals(1)
         self.angle_box.setSuffix("°")
         self.angle_box.valueChanged.connect(self.canvas.set_angle)
-        bar.addWidget(self.angle_box)
+        self.angle_box.setToolTip("精确旋转角度；也可拖动下方滑条")
         self.zoom_box=QDoubleSpinBox()
         self.zoom_box.setRange(.000001,3200)
         self.zoom_box.setDecimals(6)
         self.zoom_box.setSuffix(" %")
         self.zoom_box.setKeyboardTracking(False)
         self.zoom_box.editingFinished.connect(self.apply_zoom)
-        bar.addWidget(self.zoom_box)
+        self.zoom_box.setToolTip("精确像素缩放比例；也可拖动滑条或滚轮")
         self.addToolBarBreak()
         magbar=QToolBar("倍率控制",self)
         magbar.setObjectName("bioslide_magnification")
         magbar.setMovable(False)
         self.addToolBar(magbar)
+        brand=QLabel("BioSlide Studio")
+        brand.setObjectName("workspaceBrand")
+        magbar.addWidget(brand)
+        magbar.addSeparator()
         magbar.addWidget(QLabel("等效倍率 "))
         self.mag_box=QLineEdit()
         self.mag_box.setMaximumWidth(110)
@@ -1539,6 +1623,7 @@ class MainWindow(QMainWindow):
             self.mag_actions.append((value,a))
             magbar.addAction(a)
         self.mag_note=QLabel("仅像素缩放")
+        self.mag_note.setObjectName("workspaceHint")
         magbar.addWidget(self.mag_note)
         self.files=QListWidget()
         self.files.itemActivated.connect(lambda item:self.open_path(item.data(Qt.ItemDataRole.UserRole)))
@@ -1635,6 +1720,34 @@ class MainWindow(QMainWindow):
                                ("导出ROI",self.export_roi),
                                ("调色",self.show_color_panel)):
             action=quick.addAction(title);action.triggered.connect(callback)
+            if title=="导出ROI":quick.widgetForAction(action).setProperty("role","primary")
+        quick.addSeparator()
+        quick.addWidget(QLabel("旋转"))
+        self.rotation_slider=QSlider(Qt.Orientation.Horizontal)
+        self.rotation_slider.setRange(-1800,1799)
+        self.rotation_slider.setSingleStep(10)
+        self.rotation_slider.setPageStep(150)
+        self.rotation_slider.setFixedWidth(105)
+        self.rotation_slider.setToolTip("拖动旋转视野；不修改原图")
+        self.rotation_slider.valueChanged.connect(lambda n:self.canvas.set_angle(n/10))
+        quick.addWidget(self.rotation_slider)
+        self.angle_box.setMaximumWidth(78)
+        quick.addWidget(self.angle_box)
+        for title,delta in (("−90°",-90),("+90°",90)):
+            action=quick.addAction(title)
+            action.triggered.connect(lambda checked=False,d=delta:self.canvas.set_angle(self.canvas.angle+d))
+        quick.addSeparator()
+        quick.addWidget(QLabel("缩放"))
+        self.zoom_slider=QSlider(Qt.Orientation.Horizontal)
+        # Logarithmic zoom: entire supported range, with wheel and preset actions retained.
+        self.zoom_slider.setRange(round(100*math.log10(ZOOM_MIN)),round(100*math.log10(ZOOM_MAX)))
+        self.zoom_slider.setFixedWidth(105)
+        self.zoom_slider.setToolTip("对数缩放；适合不同尺寸切片")
+        self.zoom_slider.valueChanged.connect(self.apply_zoom_slider)
+        quick.addWidget(self.zoom_slider)
+        self.zoom_box.setMaximumWidth(100)
+        quick.addWidget(self.zoom_box)
+        self.rotation_slider.setEnabled(False);self.zoom_slider.setEnabled(False)
         view_menu.addAction(quick.toggleViewAction())
         self._normal_layout=self.saveState()
         project_menu=self.menuBar().addMenu("科研项目")
@@ -3230,6 +3343,11 @@ class MainWindow(QMainWindow):
         note=f"原始物镜 {obj:g}× · "+("数字放大" if value>obj else "等效显示倍率")
         if self.mag_note.text()!=note:self.mag_note.setText(note)
 
+    def apply_zoom_slider(self,value):
+        if self.canvas.reader is not None:
+            wanted=10**(value/100)/self.canvas.devicePixelRatioF()
+            self.zoom_center(wanted/self.canvas.zoom)
+
     def apply_zoom(self):
         if self.canvas.reader is not None:
             wanted=self.zoom_box.value()/100/self.canvas.devicePixelRatioF()
@@ -3341,6 +3459,13 @@ class MainWindow(QMainWindow):
         self.angle_box.blockSignals(True)
         self.angle_box.setValue(self.canvas.angle)
         self.angle_box.blockSignals(False)
+        if hasattr(self,"rotation_slider"):
+            for slider,value in ((self.rotation_slider,round(self.canvas.angle*10)),
+                                 (self.zoom_slider,round(100*math.log10(self.canvas.zoom*self.canvas.devicePixelRatioF())))):
+                old=slider.blockSignals(True)
+                slider.setEnabled(True)
+                slider.setValue(value)
+                slider.blockSignals(old)
         i=r.info
         lv=i.levels[0]
         details=(f"{Path(self.source).name}\n\n格式：{i.source_format}\n"
