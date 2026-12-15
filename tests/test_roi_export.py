@@ -112,3 +112,19 @@ def test_display_hash_detects_valid_modified_png(tmp_path):
         with pytest.raises(ValueError,match="SHA256"):
             build_project([dst/"manifest.json"],tmp_path/"bad",mode="if")
         assert not (tmp_path/"bad").exists()
+
+
+def test_display_preview_matches_png(tmp_path):
+    from bioslide.roi_export import preview_display
+    from dataclasses import replace
+    with SyntheticReader(width=512,height=512) as r:
+        styles=default_styles(r.info.channels,r.info.dtype)
+        styles=(replace(styles[0],low=1000,high=35000,gamma=1.5),styles[1])
+        roi=fixed_roi(240,240,180,140,25,"pixels",r.info)
+        opts=dict(styles=styles,aliases=("DAPI","IBA1"),scale=True,labels=True)
+        preview,bar=preview_display(r,roi,"Merge",**opts)
+        dest=tmp_path/"export"
+        assert not dest.exists() and roi.export_count==0
+        manifest=export_bundle(r,roi,dest,native=False,**opts)
+        np.testing.assert_array_equal(np.asarray(preview),np.asarray(Image.open(dest/"display_Merge.png")))
+        assert next(f for f in manifest["files"] if f["file"]=="display_Merge.png")["scale_bar"]==bar
