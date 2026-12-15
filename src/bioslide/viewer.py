@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
     QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox, QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QColorDialog)
 from .cache import TileCache
 from .roi import ROI, fixed_roi, dragged_roi, fits, physical_size
+from .roi_export import export_bundle
 from .display_recipe import BrightfieldStyle, adjust_rgb, make_recipe, parse_recipe
 from .fluorescence import default_styles, compose, ChannelStyle, sample_histogram
 from .reader import SyntheticReader, Region
@@ -923,7 +924,8 @@ class BrightfieldPanel(QWidget):
 
 
 class ROIPanel(QWidget):
-    """Source-coordinate rectangle management. Export is a separate stage."""
+    """Source-coordinate rectangle management and export."""
+    export_requested=Signal()
     def __init__(self,canvas):
         super().__init__()
         self.canvas=canvas
@@ -966,6 +968,9 @@ class ROIPanel(QWidget):
         self.detail=QLabel("")
         self.detail.setWordWrap(True)
         layout.addWidget(self.detail)
+        export=QPushButton("导出选中ROI…")
+        export.clicked.connect(self.export_requested.emit)
+        layout.addWidget(export)
         self.mode.currentIndexChanged.connect(self.apply)
         for box in (self.width_box,self.height_box,self.angle_box):
             box.valueChanged.connect(self.apply)
@@ -1104,6 +1109,7 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,bdock)
         self.tabifyDockWidget(fdock,bdock)
         self.roi_panel=ROIPanel(self.canvas)
+        self.roi_panel.export_requested.connect(self.export_roi)
         rdock=QDockWidget("ROI 裁剪",self)
         rdock.setWidget(self.roi_panel)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,rdock)
@@ -1127,6 +1133,97 @@ class MainWindow(QMainWindow):
                                ("同步至列表内切片",self.sync_batch),("清除待同步任务",self.clear_batch)):
             action=color_menu.addAction(title)
             action.triggered.connect(callback)
+
+    def export_roi(self):
+        c=self.canvas
+        i=c.selected_roi
+        if c.reader is None or not 0<=i<len(c.rois):
+            self.statusBar().showMessage("请先选中ROI",4000)
+            return
+        roi=c.rois[i]
+        dialog=QDialog(self)
+        dialog.setWindowTitle("高清ROI导出")
+        form=QFormLayout(dialog)
+        native=QCheckBox("原始位深单通道TIFF（所有通道）")
+        exact=roi.angle==0 and not getattr(c.reader,"pixel_semantics","").startswith("decoded-rgba")
+        native.setEnabled(exact)
+        native.setChecked(exact)
+        display=QCheckBox("显示单通道及当前Merge/RGB")
+        display.setChecked(True)
+        fmt=QComboBox()
+        fmt.addItems(["PNG","TIFF","JPEG"])
+        scale=QCheckBox("在显示图添加比例尺")
+        scale.setChecked(True)
+        labels=QCheckBox("在显示图添加通道标注")
+        labels.setChecked(True)
+        big=QCheckBox("原始TIFF强制使用BigTIFF")
+        form.addRow(native)
+        form.addRow(display)
+        form.addRow("显示图格式",fmt)
+        form.addRow(scale)
+        form.addRow(labels)
+        form.addRow(big)
+        warning=QLabel("旋转ROI仅导出显式最近邻重采样显示图；不是原始像素。原始TIFF不含调色、标注或比例尺。显示图最大16百万像素。")
+        warning.setWordWrap(True)
+        form.addRow(warning)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec()!=QDialog.DialogCode.Accepted or not (native.isChecked() or display.isChecked()):
+            return
+        parent=QFileDialog.getExistingDirectory(self,"选择导出文件夹")
+        if not parent:
+            return
+        stem=Path(self.source).stem or "slide"
+        target=Path(parent)/f"{stem}_ROI_{i+1:03d}"
+        if target.exists():
+            QMessageBox.warning(self,"目录已存在","请选择另一目录，避免覆盖已有科研图像。")
+            return
+        import threading
+        cancel=threading.Event()
+        # Serialize with current native decoder; no reader is shared concurrently.
+        c.timer.stop()
+        c.wait_for_read()
+        if c._executor is None:
+            c._executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="bioslide-decode")
+        future=c._executor.submit(export_bundle,c.reader,roi,target,source=self.source,
+             native=native.isChecked(),display=display.isChecked(),fmt=fmt.currentText().lower(),
+             scale=scale.isChecked(),labels=labels.isChecked(),bigtiff=big.isChecked(),
+             styles=c.fluorescence,brightfield=c.brightfield,channels=c.channels,cancel=cancel)
+        progress=QDialog(self)
+        progress.setWindowTitle("正在导出ROI")
+        progress.setWindowFlag(Qt.WindowType.WindowCloseButtonHint,False)
+        layout=QVBoxLayout(progress)
+        note=QLabel("正在从原始切片读取；不会修改原文件。")
+        layout.addWidget(note)
+        stop=QPushButton("取消")
+        layout.addWidget(stop)
+        def request_cancel():
+            cancel.set()
+            stop.setEnabled(False)
+            note.setText("取消中；等待当前读取结束…")
+        stop.clicked.connect(request_cancel)
+        timer=QTimer(progress)
+        timer.timeout.connect(lambda:progress.accept() if future.done() else None)
+        timer.start(50)
+        # Escape may dismiss the dialog; do not release reader ownership early.
+        progress.exec()
+        timer.stop()
+        if not future.done():
+            cancel.set()
+            try:
+                future.result()
+            except Exception:
+                pass
+        try:
+            future.result()
+            QMessageBox.information(self,"导出完成",str(target))
+        except Exception as exc:
+            QMessageBox.warning(self,"导出未完成",str(exc))
+        finally:
+            c.refresh()
+            self.navigator.rebuild()
 
     def current_recipe(self):
         r=self.canvas.reader

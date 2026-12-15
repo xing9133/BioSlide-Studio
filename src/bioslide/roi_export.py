@@ -1,0 +1,180 @@
+"""Bounded ROI export. Native TIFF and presentation derivatives stay separate."""
+from dataclasses import asdict
+from pathlib import Path
+import json
+import math
+import shutil
+import tempfile
+import numpy as np
+import tifffile
+from .reader import Region
+from .roi import native_region, fits, axis_um, direction
+from .fluorescence import default_styles, compose
+from .display_recipe import adjust_rgb
+
+TILE=256
+DISPLAY_MAX_PIXELS=16_000_000
+
+def check_cancel(cancel):
+    if cancel is not None and cancel.is_set():
+        raise RuntimeError("导出已取消")
+
+def output_plane(reader,roi,channel,x,y,w,h):
+    """Exact axis-aligned read or explicit nearest-neighbour rotated sampling."""
+    if roi.angle==0:
+        r=native_region(roi,reader.info)
+        return reader.read_region(Region(0,r.x+x,r.y+y,w,h),[channel])[0]
+    c,s=direction(roi.angle)
+    xx=np.arange(x,x+w,dtype=np.float64)+.5-roi.width/2
+    yy=np.arange(y,y+h,dtype=np.float64)[:,None]+.5-roi.height/2
+    ix=np.floor(roi.cx+xx*c-yy*s).astype(np.int64)
+    iy=np.floor(roi.cy+xx*s+yy*c).astype(np.int64)
+    x0,y0=int(ix.min()),int(iy.min())
+    x1,y1=int(ix.max())+1,int(iy.max())+1
+    a=reader.read_region(Region(0,x0,y0,x1-x0,y1-y0),[channel])[0]
+    return a[iy-y0,ix-x0]
+
+def native_tiles(reader,roi,channel,cancel):
+    dtype=np.dtype(reader.info.dtype)
+    for y in range(0,roi.height,TILE):
+        for x in range(0,roi.width,TILE):
+            check_cancel(cancel)
+            w,h=min(TILE,roi.width-x),min(TILE,roi.height-y)
+            a=output_plane(reader,roi,channel,x,y,w,h)
+            tile=np.zeros((TILE,TILE),dtype=dtype)
+            tile[:h,:w]=a
+            yield tile
+
+def write_native(path,reader,roi,channel,bigtiff=False,cancel=None):
+    native_region(roi,reader.info)
+    if getattr(reader,"pixel_semantics","").startswith("decoded-rgba"):
+        raise ValueError("OpenSlide RGBA不是原始显微镜像素")
+    dtype=np.dtype(reader.info.dtype)
+    # Conservative estimate including padded edge tiles and TIFF overhead.
+    estimated=math.ceil(roi.width/TILE)*math.ceil(roi.height/TILE)*(TILE*TILE*dtype.itemsize+32)
+    resolution=axis_um(reader.info,0)
+    kwargs={} if resolution is None else {"resolution":(10000/resolution[0],10000/resolution[1]),"resolutionunit":"CENTIMETER"}
+    tifffile.imwrite(path,data=native_tiles(reader,roi,channel,cancel),
+                     shape=(roi.height,roi.width),dtype=dtype,tile=(TILE,TILE),
+                     photometric="minisblack",metadata=None,
+                     bigtiff=bool(bigtiff or estimated>=3_900_000_000),**kwargs)
+
+def render_display(reader,roi,indices,styles,cancel=None,brightfield=None,rgb=False):
+    if roi.width*roi.height>DISPLAY_MAX_PIXELS:
+        raise ValueError("显示图超过16百万像素；请缩小ROI或仅导出原始TIFF")
+    out=np.empty((roi.height,roi.width,3),np.uint8)
+    for y in range(0,roi.height,TILE):
+        for x in range(0,roi.width,TILE):
+            check_cancel(cancel)
+            w,h=min(TILE,roi.width-x),min(TILE,roi.height-y)
+            planes=(output_plane(reader,roi,i,x,y,w,h) for i in indices)
+            a=compose(planes,styles,h,w)
+            if rgb and brightfield is not None:
+                a=adjust_rgb(a,brightfield)
+            out[y:y+h,x:x+w]=a
+    return out
+
+def annotate(a,roi,info,label,scale):
+    from PIL import Image,ImageDraw,ImageFont
+    im=Image.fromarray(a)
+    draw=ImageDraw.Draw(im)
+    font=ImageFont.load_default()
+    w,h=im.size
+    # Only draw a bar if it fits without misleading clipping.
+    size=axis_um(info,roi.angle)
+    record=None
+    if scale and size is not None and min(w,h)>=80:
+        max_um=w*.25*size[0]
+        power=10**math.floor(math.log10(max_um))
+        length=max(k*power for k in (1,2,5) if k*power<=max_um)
+        px=length/size[0]
+        x=w-12-px
+        y=h-16
+        text=f"{length:g} um" if length<1000 else f"{length/1000:g} mm"
+        box=draw.textbbox((0,0),text,font=font)
+        tw=box[2]-box[0]
+        draw.rectangle((max(0,min(x-4,w-16-tw)),max(0,y-19),w-5,h-6),fill="black")
+        draw.line((x,y,x+px,y),fill="white",width=max(1,min(4,round(h/300))))
+        draw.text((w-12-tw,y-16),text,font=font,fill="white")
+        record={"length_um":length,"ideal_pixels":px}
+    if label and min(w,h)>=40:
+        # ASCII channel index labels are robust on clean installations.
+        text=label
+        box=draw.textbbox((0,0),text,font=font)
+        if box[2]+12<=w:
+            draw.rectangle((2,2,box[2]+10,box[3]+8),fill="black")
+            draw.text((5,4),text,font=font,fill="white")
+    return im,record
+
+def export_bundle(reader,roi,destination,*,source="",native=True,display=True,fmt="png",
+                  scale=True,labels=True,bigtiff=False,styles=None,brightfield=None,
+                  channels=(0,),cancel=None):
+    from PIL import Image
+    dst=Path(destination)
+    if dst.exists():
+        raise FileExistsError(str(dst))
+    if not fits(roi,reader.info) or not (native or display) or fmt not in ("png","jpeg","tiff"):
+        raise ValueError("invalid export request")
+    if native:
+        native_region(roi,reader.info)
+        if getattr(reader,"pixel_semantics","").startswith("decoded-rgba"):
+            raise ValueError("decoded RGB/RGBA不能标记为原始显微镜通道")
+    if display and roi.width*roi.height>DISPLAY_MAX_PIXELS:
+        raise ValueError("显示图超过16百万像素；请选择较小ROI或仅导出原始TIFF")
+    temp=Path(tempfile.mkdtemp(prefix=".bioslide-",dir=dst.parent))
+    files=[]
+    try:
+        info=reader.info
+        defaults=default_styles(info.channels,info.dtype)
+        selected=tuple(styles) if styles is not None else defaults
+        if len(selected)!=len(info.channels):
+            raise ValueError("style channel count mismatch")
+        from dataclasses import replace
+        if native:
+            for i,name in enumerate(info.channels):
+                check_cancel(cancel)
+                filename=f"raw_C{i+1:02d}.tif"
+                write_native(temp/filename,reader,roi,i,bigtiff,cancel)
+                files.append({"file":filename,"kind":"native_exact","channel":i,"name":name})
+        def save_display(name,indices,ss,label,rgb=False):
+            check_cancel(cancel)
+            a=render_display(reader,roi,indices,ss,cancel,brightfield,rgb)
+            im,bar=annotate(a,roi,info,label if labels else "",scale)
+            ext={"png":"png","jpeg":"jpg","tiff":"tif"}[fmt]
+            fn=f"display_{name}.{ext}"
+            opts={"quality":95,"subsampling":0} if fmt=="jpeg" else {}
+            im.save(temp/fn,format=fmt.upper(),**opts)
+            files.append({"file":fn,"kind":"display_rgb8","channels":list(indices),"scale_bar":bar})
+        if display:
+            for i,s in enumerate(selected):
+                save_display(f"C{i+1:02d}",(i,),(replace(s,enabled=True),),f"C{i+1}")
+            if styles is not None:
+                indices=tuple(i for i,s in enumerate(styles) if s.enabled)
+                save_display("Merge",indices,tuple(styles[i] for i in indices),"Merge")
+            elif tuple(channels)==(0,1,2):
+                ss=tuple(replace(defaults[i],color=tuple(255 if k==i else 0 for k in range(3))) for i in range(3))
+                save_display("RGB",(0,1,2),ss,"RGB",True)
+            else:
+                i=channels[0]
+                save_display("Gray",(i,),(replace(defaults[i],color=(255,255,255)),),"Gray")
+        check_cancel(cancel)
+        manifest={"version":1,"source":str(source),"source_format":info.source_format,
+                  "pixel_semantics":getattr(reader,"pixel_semantics","native-reader"),
+                  "series":getattr(reader,"series",None),"z":getattr(reader,"z",None),"t":getattr(reader,"t",None),
+                  "level":0,"roi":asdict(roi),"source_corners":roi.corners(),
+                  "source_dtype":np.dtype(info.dtype).name,"channels":list(info.channels),
+                  "pixel_size_xy_um":[info.pixel_size_x_um,info.pixel_size_y_um],
+                  "output_axis_um":axis_um(info,roi.angle),
+                  "resampling":"none" if roi.angle==0 else "nearest_neighbor_pixel_centers",
+                  "fluorescence_styles":[asdict(s) for s in styles] if styles is not None else None,
+                  "brightfield_style":asdict(brightfield) if brightfield is not None else None,
+                  "files":files}
+        (temp/"manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf-8")
+        check_cancel(cancel)
+        if dst.exists():
+            raise FileExistsError(str(dst))
+        temp.rename(dst)
+        return manifest
+    finally:
+        if temp.exists():
+            shutil.rmtree(temp)
