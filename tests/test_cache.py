@@ -27,3 +27,11 @@ def test_replacement_oversize_and_item_count():
     cache.put("a", np.zeros(1, dtype=np.uint8))
     cache.put("b", np.zeros(1, dtype=np.uint8))
     assert cache.get("a") is None and cache.used_bytes == 1
+
+
+def test_peek_does_not_reorder_lru():
+    cache=TileCache(max_bytes=2,max_items=2)
+    for k in ("a","b"):cache.put(k,np.zeros(1,dtype=np.uint8))
+    assert cache.peek("a") is not None
+    cache.put("c",np.zeros(1,dtype=np.uint8))
+    assert cache.peek("a") is None and cache.peek("b") is not None

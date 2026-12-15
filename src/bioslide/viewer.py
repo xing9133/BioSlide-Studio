@@ -39,17 +39,26 @@ MAX_VISIBLE=192
 def preview_rgb(pixels):
     """Fixed dtype range, no per-tile auto-contrast; display only."""
     dtype=pixels.dtype
-    if dtype.kind in "ui":
-        limits=np.iinfo(dtype)
-        v=(pixels.astype(np.float64)-limits.min)/(float(limits.max)-limits.min)
+    # Exact fast paths for the most common scanner bit depths.
+    # 65535 is odd, so no half-integer rounding tie exists.
+    if dtype.kind=="u" and dtype.itemsize==1:
+        rgb=pixels
+    elif dtype.kind=="u" and dtype.itemsize==2:
+        # 65535 = 255 * 257; nearest integer division by 257.
+        rgb=((pixels.astype(np.uint32)+128)//257).astype(np.uint8)
     else:
-        v=np.nan_to_num(pixels.astype(np.float64),nan=0.,posinf=1.,neginf=0.)
-    rgb=np.rint(np.clip(v,0,1)*255).astype(np.uint8)
+        if dtype.kind in "ui":
+            limits=np.iinfo(dtype)
+            v=(pixels.astype(np.float64)-limits.min)/(float(limits.max)-limits.min)
+        else:
+            v=np.nan_to_num(pixels.astype(np.float64),nan=0.,posinf=1.,neginf=0.)
+        rgb=np.rint(np.clip(v,0,1)*255).astype(np.uint8)
     if rgb.shape[0]==1:
         rgb=np.repeat(rgb,3,axis=0)
     if rgb.shape[0]!=3:
         raise ValueError("preview requires one or three channels")
-    return np.ascontiguousarray(rgb.transpose(1,2,0))
+    # Always return independent display pixels, including a contiguous 1x1 RGB input.
+    return np.array(rgb.transpose(1,2,0),order='C',copy=True)
 
 
 def read_preview(reader,region,channels,styles=None,brightfield=None):
@@ -246,8 +255,11 @@ class SlideCanvas(QWidget):
         if len(channels) not in (1,3) or len(set(channels))!=len(channels) or any(
                 not 0<=c<len(self.reader.info.channels) for c in channels):
             raise ValueError("invalid preview channel selection")
+        if channels==self.channels and self.fluorescence is None:
+            self.refresh();return
         self.channels=channels
         self.fluorescence=None
+        if channels!=(0,1,2):self.brightfield=None
         self._epoch+=1
         self._overview=None
         self._stats=None
@@ -261,15 +273,19 @@ class SlideCanvas(QWidget):
             styles=tuple(styles)
             if len(styles)!=len(self.reader.info.channels) or any(not isinstance(s,ChannelStyle) for s in styles):
                 raise ValueError("invalid fluorescence display settings")
+        if styles==self.fluorescence:return
         self.fluorescence=styles
+        if styles is not None:self.brightfield=None
         self._epoch+=1
         self._overview=None
+        self._stats=None
         self.cache.clear()
         self.refresh()
 
     def set_brightfield(self,style):
         if style is not None and (self.reader is None or self.channels!=(0,1,2) or self.fluorescence is not None):
             raise ValueError("明场调色需要RGB显示模式")
+        if style==self.brightfield:return
         self.brightfield=style
         self._epoch+=1
         self._overview=None
@@ -538,7 +554,7 @@ class SlideCanvas(QWidget):
             p.scale(-self.zoom if self.flip_x else self.zoom,-self.zoom if self.flip_y else self.zoom)
             p.translate(-self.center.x(),-self.center.y())
             for r in self.regions:
-                a=self.cache.get((r,self.channels))
+                a=self.cache.peek((r,self.channels))
                 if a is None:
                     continue
                 image=QImage(a.data,r.width,r.height,a.strides[0],QImage.Format.Format_RGB888)
@@ -1386,6 +1402,14 @@ class MainWindow(QMainWindow):
         navdock.setWidget(self.navigator)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea,navdock)
         self.splitDockWidget(left,navdock,Qt.Orientation.Vertical)
+        self._work_docks=(left,navdock,dock,fdock,bdock,rdock)
+        for name,widget in zip(("slides","navigator","metadata","fluorescence","brightfield","roi"),self._work_docks):
+            widget.setObjectName("bioslide_"+name)
+        self._roi_dock=rdock
+        self._fluorescence_dock=fdock
+        self._brightfield_dock=bdock
+        self._compact_state=None
+        self._normal_layout=self.saveState()
         self.canvas.changed.connect(self.update_status)
         self.canvas.error.connect(lambda msg:self.statusBar().showMessage(msg))
         self.canvas.error.connect(lambda msg:self.roi_panel.archive_note.setText(msg) if self.canvas.roi_mode!='pan' else None)
@@ -1395,6 +1419,27 @@ class MainWindow(QMainWindow):
         prefs=menu.addAction("快捷键与鼠标")
         prefs.triggered.connect(self.edit_preferences)
         self.load_preferences()
+        view_menu=self.menuBar().addMenu("工作区")
+        action=view_menu.addAction("简洁浏览（隐藏侧栏）")
+        action.setCheckable(True);action.toggled.connect(self.set_compact_view)
+        self.compact_action=action
+        action=view_menu.addAction("恢复默认布局")
+        action.triggered.connect(self.reset_workspace)
+        view_menu.addSeparator()
+        for panel in self._work_docks:view_menu.addAction(panel.toggleViewAction())
+        # Direct access to the primary workflow without navigating advanced menus.
+        quick=QToolBar("常用科研操作",self)
+        quick.setObjectName("bioslide_quick")
+        quick.setMovable(False)
+        self.addToolBarBreak()
+        self.addToolBar(quick)
+        for title,callback in (("浏览",lambda:self.quick_roi_mode("pan")),
+                               ("框选ROI",lambda:self.quick_roi_mode("free")),
+                               ("固定尺寸ROI",lambda:self.quick_roi_mode("pixels")),
+                               ("导出ROI",self.export_roi),
+                               ("调色",self.show_color_panel)):
+            action=quick.addAction(title);action.triggered.connect(callback)
+        self._normal_layout=self.saveState()
         project_menu=self.menuBar().addMenu("科研项目")
         for title,callback in (("保存项目为…",self.save_project_file),
                                ("打开项目（合并清单）…",self.open_project_file),
@@ -1456,6 +1501,31 @@ class MainWindow(QMainWindow):
                                ("同步至列表内切片",self.sync_batch),("清除待同步任务",self.clear_batch)):
             action=color_menu.addAction(title)
             action.triggered.connect(callback)
+
+    def set_compact_view(self,enabled):
+        if enabled:
+            if self._compact_state is None:self._compact_state=self.saveState()
+            for panel in self._work_docks:panel.hide()
+        elif self._compact_state is not None:
+            state=self._compact_state;self._compact_state=None
+            self.restoreState(state)
+
+    def reset_workspace(self):
+        self.compact_action.setChecked(False)
+        self._compact_state=None
+        self.restoreState(self._normal_layout)
+
+    def quick_roi_mode(self,mode):
+        if self.compact_action.isChecked():self.compact_action.setChecked(False)
+        self.roi_panel.mode.setCurrentIndex(self.roi_panel.mode.findData(mode))
+        if mode!="pan":
+            self._roi_dock.show();self._roi_dock.raise_()
+        self.canvas.setFocus()
+
+    def show_color_panel(self):
+        if self.compact_action.isChecked():self.compact_action.setChecked(False)
+        target=self._brightfield_dock if self.brightfield_panel.isEnabled() else self._fluorescence_dock
+        target.show();target.raise_()
 
     def choose_measurement_mode(self,mode):
         self.roi_panel.mode.setCurrentIndex(self.roi_panel.mode.findData(mode))
@@ -2962,8 +3032,10 @@ class MainWindow(QMainWindow):
             return
         value=zoom_to_optical(self.canvas.zoom*self.canvas.devicePixelRatioF(),obj)
         if force or not self.mag_box.hasFocus() or not self.mag_box.isModified():
-            self.mag_box.setText(f"{value:.10g}")
-        self.mag_note.setText(f"原始物镜 {obj:g}× · "+("数字放大" if value>obj else "等效显示倍率"))
+            text=f"{value:.10g}"
+            if self.mag_box.text()!=text:self.mag_box.setText(text)
+        note=f"原始物镜 {obj:g}× · "+("数字放大" if value>obj else "等效显示倍率")
+        if self.mag_note.text()!=note:self.mag_note.setText(note)
 
     def apply_zoom(self):
         if self.canvas.reader is not None:
@@ -3073,12 +3145,13 @@ class MainWindow(QMainWindow):
         self.angle_box.blockSignals(False)
         i=r.info
         lv=i.levels[0]
-        self.details.setText(f"{Path(self.source).name}\n\n格式：{i.source_format}\n"
+        details=(f"{Path(self.source).name}\n\n格式：{i.source_format}\n"
             f"原始尺寸：{lv.width:,} × {lv.height:,}\n层级：{len(i.levels)}\n"
             f"数据类型：{i.dtype}\n通道：{', '.join(i.channels)}\n"
             f"X μm/px：{i.pixel_size_x_um if i.pixel_size_x_um is not None else '未知'}\n"
             f"Y μm/px：{i.pixel_size_y_um if i.pixel_size_y_um is not None else '未知'}\n\n"
             "当前为8-bit显示预览，不作为荧光定量数据。")
+        if self.details.text()!=details:self.details.setText(details)
         if not self.canvas.message:
             self.statusBar().showMessage(f"显示 {self.canvas.zoom*self.canvas.devicePixelRatioF()*100:.1f}%"
                 f"  |  Level {self.canvas.level}  |  待加载 {len(self.canvas.pending)}"

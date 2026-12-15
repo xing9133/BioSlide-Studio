@@ -19,6 +19,10 @@ class TileCache:
             self._items.move_to_end(key)
         return value
 
+    def peek(self,key):
+        """Paint without reordering LRU; viewport refresh records actual use."""
+        return self._items.get(key)
+
     def put(self, key, array):
         if not isinstance(array, np.ndarray) or array.dtype.hasobject:
             raise TypeError("numeric ndarray required")

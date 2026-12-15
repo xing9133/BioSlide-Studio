@@ -40,3 +40,5 @@ jobs:
       - run: python scripts/fetch_test_samples.py svs
       - run: python scripts/fetch_test_samples.py vsi
       - run: python -m pytest -v tests/test_viewer.py
+      - name: Report CPU preview microbenchmark
+        run: python scripts/benchmark_preview.py

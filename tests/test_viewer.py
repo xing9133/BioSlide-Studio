@@ -791,3 +791,39 @@ def test_project_recovery_snapshot(app,tmp_path):
         w.autosave_project()
         assert len(w.recovery.read())==2
     finally:w.close()
+
+
+def test_preview_fast_path_exact_and_independent():
+    # Exhaustively compare uint16 values against original float64 mapping.
+    for dtype in (np.uint8,np.uint16):
+        n=np.iinfo(dtype).max
+        a=np.arange(n+1,dtype=dtype).reshape(1,1,-1)
+        expected=np.rint(a.astype(np.float64)*255/n).astype(np.uint8)
+        np.testing.assert_array_equal(preview_rgb(a)[0,:,0],expected[0,0])
+    rgb=np.arange(3,dtype=np.uint8).reshape(3,1,1)
+    out=preview_rgb(rgb);out[:]=255
+    assert rgb.ravel().tolist()==[0,1,2]
+    a=np.arange(100,dtype=">u2").reshape(1,10,10)*501
+    np.testing.assert_array_equal(preview_rgb(a)[...,0],np.rint(a[0].astype(np.float64)*255/65535).astype(np.uint8))
+
+def test_workspace_compact_and_quick_roi(app,tmp_path):
+    from PySide6.QtCore import QSettings
+    w=MainWindow(settings=QSettings(str(tmp_path/"prefs.ini"),QSettings.Format.IniFormat))
+    w.show()
+    try:
+        w.demo();drain(w.canvas)
+        w.compact_action.setChecked(True)
+        assert all(d.isHidden() for d in w._work_docks)
+        w.quick_roi_mode("free")
+        assert not w.compact_action.isChecked()
+        assert not w._roi_dock.isHidden() and w.canvas.roi_mode=="free"
+        w.quick_roi_mode("pan")
+        assert w.canvas.roi_mode=="pan"
+        w.reset_workspace()
+        assert not w._work_docks[0].isHidden()
+        c=w.canvas
+        epoch=c._epoch;c.set_channels(c.channels)
+        assert c._epoch==epoch
+        c.set_fluorescence(None);c.set_brightfield(None)
+        assert c._epoch==epoch
+    finally:w.close()
