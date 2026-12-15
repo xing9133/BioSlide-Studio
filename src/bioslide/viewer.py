@@ -1705,8 +1705,11 @@ class MainWindow(QMainWindow):
         left.setWidget(self.left_panel)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea,left)
         self._left_dock=left
-        self.files.model().rowsInserted.connect(self.refresh_slide_list)
-        self.files.model().rowsRemoved.connect(self.refresh_slide_list)
+        self._slide_list_timer=QTimer(self)
+        self._slide_list_timer.setSingleShot(True)
+        self._slide_list_timer.timeout.connect(self.refresh_slide_list)
+        self.files.model().rowsInserted.connect(self.schedule_slide_list_refresh)
+        self.files.model().rowsRemoved.connect(self.schedule_slide_list_refresh)
         self.details=QLabel("尚未打开图像")
         self.details.setWordWrap(True)
         self.details.setMargin(12)
@@ -1766,7 +1769,13 @@ class MainWindow(QMainWindow):
         nav_title=QLabel("全景导航 · 点击定位")
         nav_title.setStyleSheet("font-weight:600; color:#526477;")
         nav_layout.addWidget(nav_title)
-        nav_layout.addWidget(self.navigator,1)
+        self.navigator.setMaximumHeight(240)
+        nav_layout.addWidget(self.navigator)
+        self.current_slide_summary=QLabel("当前切片：未打开")
+        self.current_slide_summary.setWordWrap(True)
+        self.current_slide_summary.setStyleSheet("color:#526477; background:#eef4f7; padding:6px; border-radius:4px;")
+        nav_layout.addWidget(self.current_slide_summary)
+        nav_layout.addStretch(1)
         self.left_splitter.addWidget(nav_panel)
         self.left_splitter.setStretchFactor(0,0)
         self.left_splitter.setStretchFactor(1,1)
@@ -1931,6 +1940,9 @@ class MainWindow(QMainWindow):
         self.resizeDocks([self._left_dock,self._fluorescence_dock],[200,300],Qt.Orientation.Horizontal)
         self.resize_slide_list()
 
+    def schedule_slide_list_refresh(self,*args):
+        if not self._slide_list_timer.isActive():self._slide_list_timer.start(0)
+
     def refresh_slide_list(self,*args):
         total=self.files.count()
         self.slide_filter.setVisible(total>=6 and not self.file_toggle.isChecked())
@@ -1967,12 +1979,16 @@ class MainWindow(QMainWindow):
         if not collapsed:self.resize_slide_list()
 
     def refresh_current_slide_summary(self):
-        if self.active_path is None:return
+        if not hasattr(self,"current_slide_summary"):return
+        if self.active_path is None:
+            self.current_slide_summary.setText("当前切片：未打开或合成演示")
+            return
+        new=[r for r in self.canvas.rois if not r.legacy_source]
+        done=sum(bool(r.export_count) for r in new)
+        self.current_slide_summary.setText(f"当前切片\nROI {len(new)}  ·  已导出 {done}  ·  待导出 {len(new)-done}")
         for i in range(self.files.count()):
             item=self.files.item(i)
             if item.data(Qt.ItemDataRole.UserRole)==self.active_path:
-                new=[r for r in self.canvas.rois if not r.legacy_source]
-                done=sum(bool(r.export_count) for r in new)
                 name=Path(self.active_path).name
                 item.setText(f"{name}  ·  {done}/{len(new)}" if new else name)
                 item.setToolTip(f"{self.active_path}\n新ROI：{len(new)}；已导出：{done}")
@@ -1987,9 +2003,14 @@ class MainWindow(QMainWindow):
 
     def toggle_right_panel(self,enabled):
         if enabled:
-            if self.compact_action.isChecked():self.compact_action.setChecked(False)
-            self.show_color_panel()
+            if self.compact_action.isChecked():
+                self.compact_action.setChecked(False)
+            else:
+                for panel in getattr(self,"_right_previous",self._work_docks[1:]):
+                    panel.show()
+                self.show_color_panel()
         else:
+            self._right_previous=tuple(panel for panel in self._work_docks[1:] if not panel.isHidden())
             for panel in self._work_docks[1:]:panel.hide()
         self.sync_right_toggle()
 
