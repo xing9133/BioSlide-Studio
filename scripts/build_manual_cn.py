@@ -154,11 +154,8 @@ src=src.replace("本手册的图为操作流程和界面结构示意，不是实
 src=src.replace("本手册为源码对应的图文初版，尚待真实界面截屏和新手实机走查，不提供 EXE。","本手册附真实 Qt 界面截图，仍待普通 Windows 笔记本与新手实机走查，不提供 EXE。")
 # Replace old text diagram; keep the explanatory flow in printable form.
 src=re.sub(r"图 1：按当前 viewer.py 布局绘制的结构示意.*?"+r"\n"+chr(96)*3+r"text\n.*?\n"+chr(96)*3,"图 1：真实工作台截图见本章末。",src,flags=re.S)
-def mermaid(m):
-    lines=m.group(1).splitlines()
-    labels=re.findall(r"\[([^\]]+)\]|\{([^}]+)\}",m.group(1))
-    return "\n\n**流程要点：** "+" → ".join(a or b for a,b in labels)+"\n\n"
-src=re.sub(chr(96)*3+r"mermaid\n(.*?)\n"+chr(96)*3,mermaid,src,flags=re.S)
+flows=iter(["原始切片 → 原始位深 TIFF → 强度定量；原始切片 → 显示调色 → 展示图 → 论文组图。","核对历史 → 浏览组织 → 框选 ROI → 标注组别 → 检查 → 导出及保留清单。","核对 ROI → 手动选择 Quant Pro 或 Adaptive Lab → 独立参数及运行 → 结果与 Mask → BioSlide 读回核查。"])
+src=re.sub(chr(96)*3+r"mermaid\n(.*?)\n"+chr(96)*3,lambda m:"\n\n**流程要点：** "+next(flows)+"\n\n",src,flags=re.S)
 groups={
   1:[("01_start","首次启动界面")],
   2:[("02_preferences","快捷键与鼠标配置")],
@@ -182,7 +179,11 @@ for p in parts[1:]:
         if path.exists():
             body.append(f'<figure><img src="{path.as_uri()}"><figcaption>{escape(caption)} · 实际 Qt 截图</figcaption></figure>')
     body.append("</section>")
-toc="".join(f'<li><a href="#chapter-{i}">{escape(re.match(r"## \d+\. ([^\n]+)",p).group(1))}</a></li>' for i,p in enumerate(parts[1:],1))
+toc_items=[]
+for p in parts[1:]:
+    chapter,title=re.match(r"## (\d+)\. ([^\n]+)",p).groups()
+    toc_items.append(f'<li><a href="#chapter-{chapter}">{escape(title)}</a></li>')
+toc="".join(toc_items)
 sha=os.getenv("GITHUB_SHA","local")[:12]
 css="""
 @page {size:A4; margin:17mm 17mm 18mm; @top-left {content:"BioSlide Studio  |  中文使用说明书";font-size:9pt;color:#64748b} @bottom-right {content:counter(page) " / " counter(pages);font-size:9pt;color:#64748b}}
