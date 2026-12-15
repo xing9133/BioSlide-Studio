@@ -122,6 +122,16 @@ try:
     set_roi(330,250,"Field-A1");set_roi(650,440,"Field-A2")
     drain()
     grab(w,"07_roi")
+    w.resize(1366,768);QTest.qWait(150);drain()
+    grab(w,"25_compact_rail")
+    w.left_toggle.trigger();QTest.qWait(100);drain()
+    grab(w,"26_left_hidden")
+    w.left_toggle.trigger();QTest.qWait(100);drain()
+    w.right_toggle.setChecked(False);QTest.qWait(100);drain()
+    grab(w,"27_right_hidden")
+    w.right_toggle.setChecked(True);QTest.qWait(100);drain()
+    w.quick_roi_mode("pixels")
+    w.resize(1440,900);QTest.qWait(100);drain()
     w.canvas.roi_hover=w.canvas.screen_at(QPointF(470,180))
     grab(w,"22_roi_hover")
     w.canvas.roi_hover=None
@@ -167,7 +177,7 @@ flows=iter(["原始切片 → 原始位深 TIFF → 强度定量；原始切片 
 src=re.sub(chr(96)*3+r"mermaid\n(.*?)\n"+chr(96)*3,lambda m:"\n\n**流程要点：** "+next(flows)+"\n\n",src,flags=re.S)
 groups={
   1:[("01_start","首次启动界面")],
-  2:[("02_preferences","快捷键与鼠标配置")],
+  2:[("25_compact_rail","紧凑左侧栏：单张切片的列表高度自适应"),("26_left_hidden","一键收起切片/导航栏，扩大中央画布"),("27_right_hidden","独立收起右侧参数区"),("02_preferences","快捷键与鼠标配置")],
   3:[("20_svs","真实公开 SVS 样本（CC0）：明场浏览")],
   4:[("21_rotation","拖动角度滑条后的视图旋转")],
   5:[("04_merge","真实多通道荧光工作台（合成演示数据）"),("05_single","单显 FITC 通道（合成演示数据）"),("06_color_menu","调色方案菜单"),("24_small_screen","1366×768 工作台：明场调色滑条")],
