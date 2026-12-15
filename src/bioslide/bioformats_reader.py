@@ -1,0 +1,136 @@
+"""Optional Bio-Formats 8.x adapter, with user-provided JAR and Java.
+
+Reads explicit series/Z/T and resolution rectangles. No implicit projection.
+The JVM is process-wide and is not shut down by closing a slide.
+"""
+from pathlib import Path
+from math import isfinite
+from operator import index
+import numpy as np
+from .reader import SlideReader, SlideInfo, Level, ReaderError, UnsupportedLayout, RegionTooLarge
+
+_TYPES = {0: "i1", 1: "u1", 2: "i2", 3: "u2", 4: "i4", 5: "u4",
+          6: "f4", 7: "f8"}
+
+
+def _decode(raw, width, height, samples, dtype, little, interleaved):
+    wire = np.dtype(dtype).newbyteorder("<" if little else ">")
+    # Java byte[] is signed; the buffer preserves the bit pattern.
+    flat = np.frombuffer(raw, dtype=wire)
+    if flat.size != width * height * samples:
+        raise ReaderError("unexpected Bio-Formats ROI byte count")
+    if interleaved:
+        return flat.reshape(height, width, samples).transpose(2, 0, 1)
+    return flat.reshape(samples, height, width)
+
+
+def _open_java(jar, heap_mib):
+    try:
+        import jpype
+    except ImportError as exc:
+        raise ReaderError("Install optional dependency: pip install -e '.[bioformats]'") from exc
+    jar = Path(jar).expanduser().resolve()
+    if not jar.is_file():
+        raise ReaderError("Bio-Formats JAR not found")
+    heap_mib = index(heap_mib)
+    if not 128 <= heap_mib <= 4096:
+        raise ValueError("heap_mib must be between 128 and 4096")
+    if not jpype.isJVMStarted():
+        jpype.startJVM(f"-Xmx{heap_mib}m", classpath=[str(jar)])
+    try:
+        return (jpype.JClass("loci.formats.ImageReader")(),
+                jpype.JClass("loci.formats.MetadataTools").createOMEXMLMetadata(),
+                jpype.JClass("ome.units.UNITS").MICROMETER,
+                str(jpype.JClass("loci.formats.FormatTools").VERSION))
+    except Exception as exc:
+        raise ReaderError("Bio-Formats classes unavailable in active JVM; restart with the intended JAR") from exc
+
+
+def _physical(metadata, series, axis, unit):
+    quantity = getattr(metadata, "getPixelsPhysicalSize" + axis)(series)
+    if quantity is None:
+        return None
+    value = float(quantity.value(unit).doubleValue())
+    return value if isfinite(value) and value > 0 else None
+
+
+class BioFormatsReader(SlideReader):
+    def __init__(self, path, *, jar, series, z, t, heap_mib=512, **kwargs):
+        path = Path(path).resolve()
+        if not path.is_file():
+            raise ReaderError(f"Input file not found: {path}")
+        series, z, t = (index(v) for v in (series, z, t))
+        self._reader, meta, unit, self.backend_version = _open_java(jar, heap_mib)
+        r = self._reader
+        try:
+            r.setFlattenedResolutions(False)
+            r.setMetadataStore(meta)
+            r.setId(str(path))
+            self.series_count = int(r.getSeriesCount())
+            if not 0 <= series < self.series_count:
+                raise ValueError(f"series out of range (count={self.series_count})")
+            r.setSeries(series)
+            r.setResolution(0)
+            self.series, self.z, self.t = series, z, t
+            self.size_z, self.size_t = int(r.getSizeZ()), int(r.getSizeT())
+            if not 0 <= z < self.size_z or not 0 <= t < self.size_t:
+                raise ValueError("Z/T index out of range")
+            self.used_files = tuple(str(f) for f in r.getUsedFiles())
+            self._samples = int(r.getRGBChannelCount())
+            self._effective = int(r.getEffectiveSizeC())
+            if r.isIndexed():
+                raise UnsupportedLayout("indexed-color image requires explicit LUT handling")
+            if self._samples not in (1, 3) or (self._samples == 3 and self._effective != 1):
+                raise UnsupportedLayout("unsupported packed channel layout")
+            code = int(r.getPixelType())
+            if code not in _TYPES:
+                raise UnsupportedLayout(f"unsupported Bio-Formats pixel type {code}")
+            dtype = np.dtype(_TYPES[code])
+            base_w, base_h = int(r.getSizeX()), int(r.getSizeY())
+            levels = []
+            for i in range(int(r.getResolutionCount())):
+                r.setResolution(i)
+                if (int(r.getPixelType()) != code or int(r.getRGBChannelCount()) != self._samples
+                        or int(r.getEffectiveSizeC()) != self._effective or r.isIndexed()
+                        or int(r.getSizeZ()) != self.size_z or int(r.getSizeT()) != self.size_t):
+                    raise UnsupportedLayout("resolution layout differs from level zero")
+                w, h = int(r.getSizeX()), int(r.getSizeY())
+                levels.append(Level(w, h, base_w/w, base_h/h))
+            r.setResolution(0)
+            if self._samples == 3:
+                names = ("Red", "Green", "Blue")
+            else:
+                names = tuple(str(meta.getChannelName(series,c) or f"channel-{c+1}")
+                              for c in range(self._effective))
+            super().__init__(SlideInfo(tuple(levels), names, dtype.str,
+                                      _physical(meta, series, "X", unit),
+                                      _physical(meta, series, "Y", unit),
+                                      str(r.getFormat())), **kwargs)
+        except BaseException:
+            r.close()
+            raise
+
+    def _read_region(self, region, channels):
+        r = self._reader
+        r.setResolution(region.level)
+        dtype = np.dtype(self.info.dtype)
+        plane_bytes = region.width * region.height * self._samples * dtype.itemsize
+        if plane_bytes > self.max_region_bytes:
+            raise RegionTooLarge("packed source plane exceeds native region budget")
+        out = np.empty((len(channels), region.height, region.width), dtype=dtype)
+        def read_plane(c):
+            p = r.getIndex(self.z, c, self.t)
+            raw = r.openBytes(p, region.x, region.y, region.width, region.height)
+            return _decode(memoryview(raw), region.width, region.height, self._samples,
+                           dtype, bool(r.isLittleEndian()), bool(r.isInterleaved()))
+        if self._samples == 3:
+            plane = read_plane(0)
+            for i, c in enumerate(channels):
+                out[i] = plane[c]
+        else:
+            for i, c in enumerate(channels):
+                out[i] = read_plane(c)[0]
+        return out
+
+    def _close(self):
+        self._reader.close()
