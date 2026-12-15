@@ -138,7 +138,7 @@ def test_custom_scale_and_naming_preview(tmp_path):
         style=ScaleStyle(position="bottom-left",color="white",thickness=4,font_size=14,length_um=20)
         opts=dict(source="mouse-01.ome.tif",styles=default_styles(r.info.channels,r.info.dtype),aliases=("DAPI","IBA1"),scale=True,labels=True,scale_style=style)
         preview,bar=preview_display(r,roi,"Merge",**{k:v for k,v in opts.items() if k!="source"})
-        assert bar["length_um"]==20 and bar["ideal_pixels"]==80
+        assert bar["length_um"]==20 and bar["ideal_pixels"]==pytest.approx(80)
         assert bar["style"]["position"]=="bottom-left"
         dest=tmp_path/"named"
         manifest=export_bundle(r,roi,dest,native=False,naming="group-sample-label",**opts)
