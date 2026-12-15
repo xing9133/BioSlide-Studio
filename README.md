@@ -1,6 +1,6 @@
 # BioSlide Studio — 科研数字切片工作站
 
-**V0.8.3-dev0 · 开发预览，非正式发行版。** 科研用途，不用于临床诊断。
+**V0.8.4-dev0 · 开发预览，非正式发行版。** 科研用途，不用于临床诊断。
 
 目标：普通科研人员免费、本地、CPU优先使用；原始切片只读。基本浏览、标注、调色及导出不依赖账号、付费AI或其他工作站。正式分发许可证和第三方依赖审计尚未完成，暂不提供EXE。
 
@@ -28,3 +28,5 @@ VSI、Leica等格式额外安装 bioformats 依赖，并自行准备 Java 17 和
 [路线](docs/ROADMAP.md) · [ROI](docs/STAGE5.md) · [调色](docs/STAGE4.md) · [项目](docs/PROJECT-ARCHIVE.md) · [定量](docs/ANALYSIS-BRIDGE.md) · [组图](docs/IMAGE-LAYOUT-BRIDGE.md) · [特殊格式](docs/VENDOR-PROJECTS.md) · [MRXS](docs/MRXS-VALIDATION.md) · [SSI](docs/SSI-VALIDATION.md)
 
 未发表图像及患者资料请留在本机。公开仓库不代表自动获得第三方素材或软件分发授权。
+
+V0.8.4新增按需显示ROI参数与本切片实验组复用；切换切片时新组别清空，避免误标。新回归待核实。

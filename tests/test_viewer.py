@@ -1015,3 +1015,38 @@ def test_reader_operation_blocks_switch_and_close(app,tmp_path):
         c.refresh();drain(c)
     finally:
         w.canvas.external_read=False;w.close()
+
+
+def test_roi_panel_simplified_controls_and_group_isolation(app,tmp_path):
+    from PySide6.QtCore import QSettings
+    from bioslide.roi import fixed_roi
+    w=MainWindow(settings=QSettings(str(tmp_path/"prefs.ini"),QSettings.Format.IniFormat))
+    w.show()
+    try:
+        w.demo();c=w.canvas;p=w.roi_panel
+        assert p.fixed_parameters.isHidden() and p.preview_controls.isHidden()
+        p.mode.setCurrentIndex(p.mode.findData("pixels"))
+        assert not p.fixed_parameters.isHidden() and p.width_box.suffix()==" px"
+        p.mode.setCurrentIndex(p.mode.findData("micrometres"))
+        assert p.width_box.suffix()==" μm"
+        p.mode.setCurrentIndex(p.mode.findData("free"))
+        assert p.fixed_parameters.isHidden()
+        p.new_group.setText("Control")
+        r=fixed_roi(300,300,100,100,0,"pixels",c.reader.info)
+        c.add_roi(r)
+        assert c.rois[0].group=="Control"
+        assert p.group_pick.count()==2
+        p.new_group.clear();p.group_pick.setCurrentIndex(1)
+        assert c.next_group=="Control"
+        assert "未导出 1" in p.roi_summary.text()
+        c.mark_exported(c.rois[0].uid)
+        assert "未导出 0" in p.roi_summary.text()
+        from dataclasses import replace
+        p.show_preview([replace(r,legacy_source="fixture")])
+        assert not p.preview_controls.isHidden()
+        p.show_preview([])
+        assert p.preview_controls.isHidden()
+        w.demo()
+        assert p.new_group.text()=="" and c.next_group==""
+        assert p.group_pick.count()==1
+    finally:w.close()

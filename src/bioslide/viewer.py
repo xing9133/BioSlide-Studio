@@ -7,10 +7,10 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal, QSettings
+from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal, QSettings, QStringListModel
 from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPolygonF, QPen, QKeySequence
 from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QFileDialog,
-    QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox, QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QColorDialog)
+    QInputDialog, QMessageBox, QLabel, QComboBox, QToolBar, QDockWidget, QListWidget, QListWidgetItem, QDoubleSpinBox, QLineEdit, QDialog, QDialogButtonBox, QFormLayout, QKeySequenceEdit, QCheckBox, QScrollArea, QVBoxLayout, QHBoxLayout, QPushButton, QColorDialog, QCompleter)
 from .cache import TileCache
 from . import project_archive as project
 from .roi import ROI, fixed_roi, dragged_roi, fits, physical_size, overlaps
@@ -1121,7 +1121,9 @@ class ROIPanel(QWidget):
                            ("测量直线（点击两点）","measure-line"),("测量多边形（右键或Enter结束）","measure-polygon")):
             self.mode.addItem(label,mode)
         layout.addWidget(self.mode)
-        form=QFormLayout()
+        self.fixed_parameters=QWidget()
+        form=QFormLayout(self.fixed_parameters)
+        form.setContentsMargins(0,0,0,0)
         self.width_box=QDoubleSpinBox()
         self.height_box=QDoubleSpinBox()
         self.angle_box=QDoubleSpinBox()
@@ -1135,17 +1137,25 @@ class ROIPanel(QWidget):
         form.addRow("宽度",self.width_box)
         form.addRow("高度",self.height_box)
         form.addRow("原图方向",self.angle_box)
-        layout.addLayout(form)
+        layout.addWidget(self.fixed_parameters)
         self.note=QLabel("自由框选随当前视野方向；固定框按原图角度。")
         self.note.setWordWrap(True)
         layout.addWidget(self.note)
         self.new_group=QLineEdit()
         self.new_group.setMaxLength(80)
-        self.new_group.setPlaceholderText("如 Control / Model / Treatment")
+        self.new_group.setPlaceholderText("手动输入组别，或选择本切片已有组别")
+        self.group_model=QStringListModel(self)
+        self.group_completer=QCompleter(self.group_model,self)
+        self.group_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.new_group.setCompleter(self.group_completer)
         self.new_group.textChanged.connect(lambda text:setattr(canvas,"next_group",text.strip()))
-        layout.addWidget(QLabel("新ROI实验组别（可留空）"))
+        self.group_label=QLabel("新ROI / 测量的组别（可留空）")
+        layout.addWidget(self.group_label)
         layout.addWidget(self.new_group)
-        self.allow_once=QCheckBox("仅下一次允许重叠")
+        self.group_pick=QComboBox()
+        self.group_pick.currentIndexChanged.connect(self.choose_existing_group)
+        layout.addWidget(self.group_pick)
+        self.allow_once=QCheckBox("仅下一次允许重叠（慎用）")
         self.allow_once.toggled.connect(lambda checked:setattr(canvas,"allow_overlap_once",checked))
         layout.addWidget(self.allow_once)
         self.archive_note=QLabel("已打开文件的ROI自动保存至本机")
@@ -1158,9 +1168,12 @@ class ROIPanel(QWidget):
         history=QPushButton("导入历史标注（XML / GeoJSON）…")
         history.clicked.connect(self.history_import.emit)
         layout.addWidget(history)
+        self.preview_controls=QWidget()
+        preview_layout=QVBoxLayout(self.preview_controls)
+        preview_layout.setContentsMargins(0,0,0,0)
         self.history_pick=QComboBox()
         self.history_pick.currentIndexChanged.connect(self.focus_preview)
-        layout.addWidget(self.history_pick)
+        preview_layout.addWidget(self.history_pick)
         hr=QHBoxLayout()
         accept=QPushButton("确认导入")
         accept.clicked.connect(self.history_accept.emit)
@@ -1168,10 +1181,14 @@ class ROIPanel(QWidget):
         cancel.clicked.connect(self.history_cancel.emit)
         hr.addWidget(accept)
         hr.addWidget(cancel)
-        layout.addLayout(hr)
+        preview_layout.addLayout(hr)
+        layout.addWidget(self.preview_controls)
+        self.preview_controls.hide()
         ack=QPushButton("确认历史状态 / 继续裁剪")
         ack.clicked.connect(self.history_ack.emit)
         layout.addWidget(ack)
+        self.roi_summary=QLabel("ROI：0")
+        layout.addWidget(self.roi_summary)
         self.items=QListWidget()
         self.items.currentRowChanged.connect(self.select_roi)
         self.items.itemActivated.connect(lambda item:canvas.focus_roi(self.items.row(item)))
@@ -1187,9 +1204,14 @@ class ROIPanel(QWidget):
         row.addWidget(edit)
         row.addWidget(remove)
         layout.addLayout(row)
+        self.details_toggle=QCheckBox("显示选中ROI详细信息")
+        layout.addWidget(self.details_toggle)
         self.detail=QLabel("")
         self.detail.setWordWrap(True)
+        self.detail.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.detail)
+        self.detail.hide()
+        self.details_toggle.toggled.connect(self.detail.setVisible)
         export=QPushButton("导出选中ROI…")
         export.clicked.connect(self.export_requested.emit)
         layout.addWidget(export)
@@ -1208,9 +1230,35 @@ class ROIPanel(QWidget):
     def apply(self,*args):
         mode=self.mode.currentData()
         fixed=mode in ("pixels","micrometres")
+        self.fixed_parameters.setVisible(fixed)
+        unit="μm" if mode=="micrometres" else "px"
+        for box in (self.width_box,self.height_box):box.setSuffix(" "+unit)
+        self.note.setText({"pan":"拖动平移、滚轮缩放；选择裁剪模式后再框选。","free":"拖动矩形；位置和角度对应原图。","pixels":"点击中心，以像素固定宽高。","micrometres":"点击中心，需可信物理校准。","measure-line":"点击两点，Esc取消。","measure-polygon":"逐点点击，右键或Enter完成，Esc取消。"}[mode])
         for box in (self.width_box,self.height_box,self.angle_box):
             box.setEnabled(fixed)
         self.canvas.configure_roi(mode,self.width_box.value(),self.height_box.value(),self.angle_box.value())
+
+    def choose_existing_group(self,index):
+        if index>0:
+            self.new_group.setText(self.group_pick.itemData(index))
+            self.group_pick.blockSignals(True)
+            self.group_pick.setCurrentIndex(0)
+            self.group_pick.blockSignals(False)
+
+    def refresh_groups(self):
+        groups=sorted({r.group for r in self.canvas.rois if r.group and not r.legacy_source},key=str.casefold)
+        self.group_model.setStringList(groups)
+        self.group_pick.blockSignals(True)
+        self.group_pick.clear()
+        self.group_pick.addItem("选择本切片已有组别…",None)
+        for group in groups:self.group_pick.addItem(group,group)
+        self.group_pick.setEnabled(bool(groups))
+        self.group_pick.blockSignals(False)
+
+    def reset_new_group(self):
+        self.new_group.clear()
+        self.canvas.next_group=""
+        self.refresh_groups()
 
     def delete_selected(self):
         i=self.items.currentRow()
@@ -1231,6 +1279,7 @@ class ROIPanel(QWidget):
 
     def show_preview(self,rois):
         self.canvas.history_preview=list(rois)
+        self.preview_controls.setVisible(bool(rois))
         self.history_pick.blockSignals(True)
         self.history_pick.clear()
         self.history_pick.addItems([f"{i+1}: {r.legacy_name[:80]} ({r.width}×{r.height})" for i,r in enumerate(rois)])
@@ -1272,6 +1321,10 @@ class ROIPanel(QWidget):
             self.detail.clear()
 
     def refresh_list(self):
+        self.refresh_groups()
+        rows=self.canvas.rois
+        new=[r for r in rows if not r.legacy_source]
+        self.roi_summary.setText(f"新ROI {len(new)} · 未导出 {sum(not r.export_count for r in new)} · 历史保护 {len(rows)-len(new)}")
         self.items.blockSignals(True)
         self.items.clear()
         for i,r in enumerate(self.canvas.rois):
@@ -3081,6 +3134,7 @@ class MainWindow(QMainWindow):
         self._restoring_rois=True
         try:
             self.canvas.set_reader(reader)
+            self.roi_panel.reset_new_group()
             self.canvas.allow_overlap_once=False
             self.restore_roi_annotations(path_key,reader)
             self.restore_measurements(path_key,reader)
