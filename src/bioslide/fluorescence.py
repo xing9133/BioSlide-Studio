@@ -79,6 +79,22 @@ def sample_histogram(reader,channel):
     if not values.size:
         raise ValueError("没有有限强度像素")
     low,high=np.percentile(values,[1,99])
+    positive=values[values>0]
+    display_low,display_high=np.percentile(positive,[1,99.5]) if positive.size else (low,high)
     counts,edges=np.histogram(values,bins=64)
     return {"level":level,"n":int(values.size),"low":float(low),"high":float(high),
+            "display_low":float(display_low),"display_high":float(display_high),
             "counts":counts.tolist(),"edges":edges.tolist()}
+
+
+def auto_display_styles(reader):
+    """Bounded display sampling. Keep uint background above zero visible."""
+    from dataclasses import replace
+    result=[]
+    for i,style in enumerate(default_styles(reader.info.channels,reader.info.dtype)):
+        data=sample_histogram(reader,i)
+        high=data['display_high']
+        low=data['display_low']-.15*(high-data['display_low'])
+        if np.dtype(reader.info.dtype).kind=='u':low=max(0.,low)
+        result.append(replace(style,low=low,high=high,gamma=1.3) if high>low else style)
+    return tuple(result)

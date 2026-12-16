@@ -6,6 +6,7 @@ import hashlib
 import math
 import re
 import xml.etree.ElementTree as ET
+import uuid
 from .roi import ROI, fits
 
 MAX_BYTES=4*1024*1024
@@ -116,7 +117,18 @@ def merge_reviewed(existing,incoming,info):
                 continue
         if r.uid in ids:
             old=ids[r.uid]
-            if not same_vertices(old,r) or old.corners()!=r.corners():
+            same_vendor_object = (old.legacy_kind == r.legacy_kind == 'CaseViewer MRXS polygon'
+                    or (old.legacy_kind == r.legacy_kind == 'OlyVIA polygon'
+                        and old.legacy_source.rsplit(':',1)[0] == r.legacy_source.rsplit(':',1)[0]))
+            changed = (not same_vertices(old,r) or old.corners()!=r.corners()
+                       or (same_vendor_object and (old.label,old.note,old.legacy_name)!=(r.label,r.note,r.legacy_name)))
+            if changed:
+                if same_vendor_object:
+                    from dataclasses import replace
+                    updated=replace(r,uid=old.uid,export_count=old.export_count)
+                    result[result.index(old)]=updated
+                    ids[old.uid]=updated
+                    continue
                 raise ValueError("同一历史标注已存在，但坐标变换不同；未覆盖")
             continue
         # Unknown external identity: do not silently discard a distinct historical note.
@@ -128,3 +140,129 @@ def merge_reviewed(existing,incoming,info):
     if len(result)>500:
         raise ValueError("合并后超出500个ROI上限")
     return result
+
+
+def read_mrxs_caseviewer(path,info):
+    """Read the embedded polygon subset found in MIRAX DataNNNN.dat files.
+
+    CaseViewer stores these annotations as XML records inside the companion
+    data directory. We only read ``slide_flag`` + ``SimpleBookmark`` +
+    ``polygon_data`` records; all imported ROIs remain protected history.
+    """
+    path=Path(path)
+    if path.suffix.lower()!='.mrxs':
+        raise ValueError('expected an MRXS slide')
+    from .mrxs_bundle import _plain,MAX_FILES
+    import os,stat
+    side=path.with_suffix('')
+    _plain(path,'file');_plain(side,'dir')
+    files=sorted(side.glob('Data*.dat'),key=lambda p:p.name.casefold())
+    if len(files)>MAX_FILES:
+        raise ValueError('too many MRXS data files to scan')
+    accepted=[];issues=[];seen_uids=set();seen_records=set()
+    marker=b'<slide_flag_data'
+
+    def record_at(file,offset):
+        base=max(0,offset-65536)
+        with file.open('rb') as stream:
+            stream.seek(base);prefix=stream.read(offset-base)
+            start=prefix.rfind(b'<data')
+            while start>=0 and start+5<len(prefix) and prefix[start+5:start+6] not in (b'>',b' ',b'\t',b'\r',b'\n'):
+                start=prefix.rfind(b'<data',0,start)
+            # MIRAX files also include an XML schema header before their data
+            # records. A slide_flag_data marker in that header is not an ROI.
+            if start<0:return None
+            absolute=base+start;stream.seek(absolute);blob=stream.read(8*1024*1024+1)
+        end=blob.find(b'</data>')
+        if end<0 or end>8*1024*1024:raise ValueError('embedded XML record exceeds limit')
+        raw=blob[:end+7]
+        if re.search(br'<!\s*(DOCTYPE|ENTITY)',raw.replace(b'\x00',b''),re.I):
+            raise ValueError('DTD/entity declarations are not supported')
+        return absolute,ET.fromstring(raw)
+
+    for file in files:
+        try:
+            _plain(file,'file')
+            with file.open('rb') as stream:
+                carry=b'';position=0;last=-1
+                while True:
+                    chunk=stream.read(1024*1024)
+                    if not chunk:break
+                    data=carry+chunk;base=position-len(carry);cursor=0
+                    while True:
+                        found=data.find(marker,cursor)
+                        if found<0:break
+                        absolute=base+found;cursor=found+len(marker)
+                        if absolute<=last:continue
+                        last=absolute
+                        try:
+                            parsed=record_at(file,absolute)
+                            if parsed is None:continue
+                            record_offset,root=parsed
+                            if record_offset in seen_records:continue
+                            seen_records.add(record_offset)
+                            for container in root.iter():
+                                if container.tag.rsplit('}',1)[-1].casefold()!='slide_flag_data':continue
+                                children=list(container)
+                                for index,node in enumerate(children):
+                                    if node.tag.rsplit('}',1)[-1].casefold()!='slide_flag':continue
+                                    tail=children[index+1:]
+                                    following=[]
+                                    for sibling in tail:
+                                        if sibling.tag.rsplit('}',1)[-1].casefold()=='slide_flag':break
+                                        following.append(sibling)
+                                    bookmark=next((e for e in following if e.tag.rsplit('}',1)[-1].casefold()=='simplebookmark'),None)
+                                    polygon=next((e for e in following if e.tag.rsplit('}',1)[-1].casefold()=='polygon_data'),None)
+                                    if bookmark is None or polygon is None:
+                                        issues.append(f'{file.name}@{record_offset}: unsupported CaseViewer annotation')
+                                        continue
+                                    points_node=next((e for e in polygon.iter() if e.tag.rsplit('}',1)[-1].casefold()=='polygon_points'),None)
+                                    point_nodes=[e for e in polygon.iter() if e.tag.rsplit('}',1)[-1].casefold()=='polygon_point']
+                                    declared=int(points_node.attrib.get('polypointcount','-1')) if points_node is not None else -1
+                                    if not 4<=declared<=4097 or len(point_nodes)!=declared:
+                                        issues.append(f'{file.name}@{record_offset}: invalid polygon vertex count')
+                                        continue
+                                    pts=[]
+                                    for point in point_nodes:
+                                        pts.append((float(point.attrib['polypointX']),float(point.attrib['polypointY'])))
+                                    if pts[0]==pts[-1]:pts.pop()
+                                    if len(pts)<3 or any(not math.isfinite(x) or not math.isfinite(y) for x,y in pts):
+                                        issues.append(f'{file.name}@{record_offset}: invalid polygon coordinates')
+                                        continue
+                                    area=abs(sum(pts[i][0]*pts[(i+1)%len(pts)][1]-pts[(i+1)%len(pts)][0]*pts[i][1] for i in range(len(pts))))/2
+                                    if area<=0:
+                                        issues.append(f'{file.name}@{record_offset}: zero-area polygon')
+                                        continue
+                                    x0,y0=math.floor(min(x for x,y in pts)),math.floor(min(y for x,y in pts))
+                                    x1,y1=math.ceil(max(x for x,y in pts)),math.ceil(max(y for x,y in pts))
+                                    if x1<=x0 or y1<=y0:
+                                        issues.append(f'{file.name}@{record_offset}: invalid polygon bounds')
+                                        continue
+                                    caption=bookmark.attrib.get('Caption','')
+                                    desc=bookmark.attrib.get('Desc','')
+                                    object_id=node.attrib.get('ObjectGUID','').strip('{}')
+                                    try:uid=uuid.UUID(object_id).hex
+                                    except (ValueError,AttributeError):
+                                        shape=repr((caption,pts)).encode('utf-8')
+                                        uid=hashlib.sha256(file.name.encode()+str(record_offset).encode()+shape).hexdigest()[:32]
+                                    if uid in seen_uids:
+                                        issues.append(f'{file.name}@{record_offset}: duplicate annotation identity')
+                                        continue
+                                    roi=ROI((x0+x1)/2,(y0+y1)/2,x1-x0,y1-y0,0.,
+                                            label=caption[:120],note=desc[:500],uid=uid,
+                                            legacy_source=f'CaseViewer MRXS:{path.name}:{file.name}:{record_offset}',
+                                            legacy_name=caption[:2048],legacy_kind='CaseViewer MRXS polygon',
+                                            legacy_points=tuple(pts))
+                                    if not fits(roi,info):
+                                        issues.append(f'{file.name}@{record_offset}: annotation lies outside slide bounds')
+                                        continue
+                                    accepted.append(roi);seen_uids.add(uid)
+                                    if len(accepted)>MAX_ROWS:raise ValueError('too many embedded annotations')
+                        except (OSError,ValueError,KeyError,TypeError,ET.ParseError) as exc:
+                            issues.append(f'{file.name}@{absolute}: {exc}')
+                    overlap=len(marker)-1
+                    carry=data[-overlap:] if len(data)>=overlap else data
+                    position+=len(chunk)
+        except (OSError,ValueError) as exc:
+            issues.append(f'{file.name}: {exc}')
+    return accepted,issues

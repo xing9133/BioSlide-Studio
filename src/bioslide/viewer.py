@@ -15,9 +15,9 @@ from .cache import TileCache
 from . import project_archive as project
 from .roi import ROI, fixed_roi, dragged_roi, fits, physical_size, overlaps
 from .roi_archive import archive_key, encode_archive, decode_archive, group_color
-from .legacy_annotations import candidates, read_caseviewer, merge_reviewed
+from .legacy_annotations import candidates, read_caseviewer, read_mrxs_caseviewer, merge_reviewed
 from .annotation_exchange import export_geojson, read_geojson, export_portable, read_portable, merge_portable, decode_geojson
-from dataclasses import replace
+from dataclasses import replace, asdict
 import json
 from .roi_export import export_bundle,export_batch,channel_aliases,ExportCancelled,display_specs,preview_display,ScaleStyle,roi_name
 from .modal_task import run_modal_task
@@ -25,7 +25,11 @@ from .analysis_bridge import ENGINES,prepare_handoff,verify_handoff
 from . import result_registry
 from . import measurements as measure
 from .display_recipe import BrightfieldStyle, adjust_rgb, make_recipe, parse_recipe
-from .fluorescence import default_styles, compose, ChannelStyle, sample_histogram
+from .fluorescence import default_styles, compose, ChannelStyle, sample_histogram, auto_display_styles
+from . import olyvia
+from . import olyvia_write
+from . import saiviewer
+from .bioformats_reader import default_jar
 from .reader import SyntheticReader, Region
 from .geometry import scale_bar
 from .preferences import DEFAULT_KEYS, encode_view, decode_view
@@ -830,6 +834,8 @@ class SlideCanvas(QWidget):
             raise ValueError("每张切片最多保存500个ROI")
         hits=overlaps(roi,self.rois)
         if hits:
+            if any(self.rois[i].legacy_source for i,_,_ in hits):
+                raise ValueError('与历史保护区重叠；即使允许普通 ROI 重叠，也不能覆盖历史取样区域。')
             i,new_ratio,old_ratio=max(hits,key=lambda h:h[1])
             other=self.rois[i]
             message=f"与ROI {i+1}（{other.group or '未分组'}）重叠：新框 {new_ratio:.1%}，旧框 {old_ratio:.1%}"
@@ -1396,6 +1402,8 @@ class FluorescencePanel(QWidget):
     """Explicit fluorescence display mode; original arrays never modified."""
     changed=Signal(object)
     sample_requested=Signal(int)
+    brighten_requested=Signal()
+    source_display_requested=Signal()
     aliases_requested=Signal()
 
     def __init__(self,parent=None):
@@ -1480,6 +1488,14 @@ class FluorescencePanel(QWidget):
         buttons.addWidget(sample)
         buttons.addWidget(self.auto_button)
         self.layout.addLayout(buttons)
+        self.brighten_all=QPushButton("全部通道自动提亮")
+        self.brighten_all.setToolTip("按固定网格采样调整显示；保留原始像素，不用于定量")
+        self.brighten_all.clicked.connect(self.brighten_requested.emit)
+        self.layout.addWidget(self.brighten_all)
+        self.source_display=QPushButton("恢复 VSI 保存的显示参数")
+        self.source_display.clicked.connect(self.source_display_requested.emit)
+        self.source_display.setEnabled(False)
+        self.layout.addWidget(self.source_display)
         self.reset_window_button=QPushButton("重置当前通道窗口 / Gamma")
         self.reset_window_button.clicked.connect(self.reset_window)
         self.layout.addWidget(self.reset_window_button)
@@ -1494,6 +1510,7 @@ class FluorescencePanel(QWidget):
 
     def configure(self,names,dtype,allowed=True):
         self._preview_timer.stop()
+        self.source_styles=None
         self.auto_pending=False
         for widget in (self.compare,self.lock):
             old=widget.blockSignals(True);widget.setChecked(False);widget.blockSignals(old)
@@ -1533,6 +1550,7 @@ class FluorescencePanel(QWidget):
             self.rows.append((enabled,color))
             self.update_color(i)
         self.setEnabled(bool(allowed and self.names))
+        self.source_display.setEnabled(False)
         self.note.setText("颜色仅用于显示；默认使用原始数据类型范围。" if allowed else "该文件为解码RGB/RGBA；请使用原始多通道读取后端。")
         self.update_editability()
 
@@ -1551,8 +1569,10 @@ class FluorescencePanel(QWidget):
                     except (ValueError,OverflowError):
                         self.sample_note.setText("无效待应用窗口；保留最近有效参数。")
             self.auto_pending=False
-        for widget in (self.row_widget,self.show_all,self.hide_all,self.low,self.high,self.gamma,self.apply_button,self.histogram,self.auto_button,self.reset_window_button,self.reset,*self.window_sliders.values()):
+        for widget in (self.row_widget,self.show_all,self.hide_all,self.low,self.high,self.gamma,self.apply_button,self.histogram,self.auto_button,self.brighten_all,self.reset_window_button,self.reset,*self.window_sliders.values()):
             widget.setEnabled(not locked)
+        if hasattr(self,'source_display'):
+            self.source_display.setEnabled(not locked and bool(getattr(self,'source_styles',None)))
         self.mode.setEnabled(not self.lock.isChecked() and not self.compare.isChecked())
         self.lock.setEnabled(not self.compare.isChecked() and (self.mode.isChecked() or self.lock.isChecked()))
         self.compare.setEnabled(self.mode.isChecked())
@@ -1889,6 +1909,9 @@ class ROIPanel(QWidget):
     batch_requested=Signal()
     measure_csv_requested=Signal()
     history_import=Signal()
+    olyvia_refresh=Signal()
+    saiviewer_refresh=Signal()
+    saiviewer_write=Signal()
     history_accept=Signal()
     history_cancel=Signal()
     history_ack=Signal()
@@ -1962,6 +1985,19 @@ class ROIPanel(QWidget):
         history=QPushButton("导入历史标注（XML / GeoJSON）…")
         history.clicked.connect(self.history_import.emit)
         layout.addWidget(history)
+        self.olyvia_button=QPushButton("导入 / 刷新 OlyVIA 标注")
+        self.olyvia_button.setToolTip("先在 OlyVIA 保存标记，再读取当前 VSI 组织层；旧保护区不会自动删除")
+        self.olyvia_button.clicked.connect(self.olyvia_refresh.emit)
+        self.olyvia_button.setEnabled(False)
+        layout.addWidget(self.olyvia_button)
+        self.saiviewer_button=QPushButton("查看 / 手动刷新 SaiViewer ROI")
+        self.saiviewer_button.setToolTip("已自动监视当前切片的 SaiViewer sidecar；此按钮可立即预览并导入")
+        self.saiviewer_button.clicked.connect(self.saiviewer_refresh.emit)
+        layout.addWidget(self.saiviewer_button)
+        self.saiviewer_write_button=QPushButton("立即同步 SaiViewer ROI")
+        self.saiviewer_write_button.setToolTip("新 ROI 会自动排队同步；此按钮可手动立即同步，SaiViewer 运行时会等待退出")
+        self.saiviewer_write_button.clicked.connect(self.saiviewer_write.emit)
+        layout.addWidget(self.saiviewer_write_button)
         self.preview_controls=QWidget()
         preview_layout=QVBoxLayout(self.preview_controls)
         preview_layout.setContentsMargins(0,0,0,0)
@@ -2253,12 +2289,13 @@ class ROIPanel(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self,settings=None):
         super().__init__()
-        self.setWindowTitle("BioSlide Studio · 研究预览")
+        from . import __version__
+        self.setWindowTitle("BioSlide Studio "+__version__+" · 研究预览")
         self.resize(1240,760)
         self.setStyleSheet(WORKSPACE_STYLE)
         self.canvas=SlideCanvas()
         self.setCentralWidget(self.canvas)
-        self.jar=os.environ.get("BIOSLIDE_BF_JAR")
+        self.jar=default_jar()
         self.source=""
         self.active_path=None
         self.file_options={}
@@ -2290,6 +2327,14 @@ class MainWindow(QMainWindow):
         self.recovery_timer.setInterval(60000)
         self.recovery_timer.timeout.connect(self.autosave_project)
         self.recovery_timer.start()
+        self._saiviewer_sidecar=None
+        self._saiviewer_seen_stat=None
+        self._saiviewer_busy=False
+        self._saiviewer_blocked=False
+        self._saiviewer_waiting=False
+        self._saiviewer_timer=QTimer(self)
+        self._saiviewer_timer.setInterval(1500)
+        self._saiviewer_timer.timeout.connect(self.saiviewer_auto_sync_tick)
         self.shortcut_actions={}
         bar=QToolBar("切片浏览")
         bar.setObjectName("bioslide_browse")
@@ -2313,6 +2358,13 @@ class MainWindow(QMainWindow):
             bar.addAction(action)
             if title in DEFAULT_KEYS:
                 self.shortcut_actions[title]=action
+        self.save_vsi_action=QAction(self.style().standardIcon(standard.SP_DialogSaveButton),'保存 ROI',self)
+        self.save_vsi_action.setShortcut(QKeySequence('Ctrl+S'))
+        self.save_vsi_action.setToolTip('直接写入当前 VSI，并自动备份小型 VSI 文件和同步记录；请先在 OlyVIA 关闭此切片')
+        self.save_vsi_action.setEnabled(False)
+        self.save_vsi_action.triggered.connect(self.save_olyvia_current)
+        bar.addAction(self.save_vsi_action)
+        self.addAction(self.save_vsi_action)
         self.channel_box=QComboBox()
         self.channel_box.setMinimumWidth(145)
         self.channel_box.currentIndexChanged.connect(self.channel_changed)
@@ -2410,6 +2462,8 @@ class MainWindow(QMainWindow):
         self.fluorescence_panel.lock.toggled.connect(self.remember_display_lock)
         self.fluorescence_panel.aliases_requested.connect(self.edit_channel_aliases)
         self.fluorescence_panel.sample_requested.connect(self.canvas.request_histogram)
+        self.fluorescence_panel.brighten_requested.connect(self.brighten_all_channels)
+        self.fluorescence_panel.source_display_requested.connect(self.restore_vsi_display)
         self.canvas.histogram_ready.connect(self.fluorescence_panel.receive_sample)
         scroll=QScrollArea()
         scroll.setWidgetResizable(True)
@@ -2434,6 +2488,9 @@ class MainWindow(QMainWindow):
         self.roi_panel.batch_requested.connect(self.export_multiple_rois)
         self.roi_panel.measure_csv_requested.connect(self.export_measurements)
         self.roi_panel.history_import.connect(self.import_history)
+        self.roi_panel.olyvia_refresh.connect(self.refresh_olyvia_history)
+        self.roi_panel.saiviewer_refresh.connect(self.refresh_saiviewer_history)
+        self.roi_panel.saiviewer_write.connect(self.write_saiviewer_rois)
         self.roi_panel.history_accept.connect(self.confirm_history_import)
         self.roi_panel.history_cancel.connect(self.cancel_history_preview)
         self.roi_panel.history_ack.connect(self.ack_history)
@@ -2616,7 +2673,13 @@ class MainWindow(QMainWindow):
         action=project_menu.addAction("跨切片批量导出（可选）…")
         action.triggered.connect(self.export_multiple_slides)
         history_menu=self.menuBar().addMenu("标注交换")
+        self.history_menu=history_menu
+        history_menu.addAction(self.save_vsi_action)
         for title,callback in (("导入历史XML / GeoJSON",self.import_history),
+                               ("导入 / 刷新 OlyVIA 标注",self.refresh_olyvia_history),
+                               ("导入 / 刷新 SaiViewer ROI",self.refresh_saiviewer_history),
+                               ("写入 SaiViewer 新 ROI（备份后追加）",self.write_saiviewer_rois),
+                               ("导出 OlyVIA 可读 VSI 副本（实验）…",self.save_olyvia_copy),
                                ("导出GeoJSON（第三方交换）",self.save_geojson),
                                ("导出完整标注备份",self.save_portable),
                                ("恢复完整标注备份",self.load_portable),
@@ -2627,6 +2690,7 @@ class MainWindow(QMainWindow):
             action=history_menu.addAction(title)
             action.triggered.connect(callback)
         analysis_menu=self.menuBar().addMenu("科研定量")
+        self.analysis_menu=analysis_menu
         for engine in ENGINES:
             action=analysis_menu.addAction("发送ROI至 "+ENGINES[engine]["name"]+"…")
             action.triggered.connect(lambda checked=False,e=engine:self.analysis_handoff(e))
@@ -2656,6 +2720,9 @@ class MainWindow(QMainWindow):
                                ("同步至列表内切片",self.sync_batch),("同步并锁定荧光参数",self.sync_and_lock_batch),("清除待同步任务",self.clear_batch)):
             action=color_menu.addAction(title)
             action.triggered.connect(callback)
+        # Keep QAction wrappers alive on PySide6 6.8: temporary menuBar().actions()
+        # wrappers can otherwise invalidate the associated QMenu on collection.
+        self._menu_actions=list(self.menuBar().actions())
 
     def initialize_rail_sizes(self):
         self.resizeDocks([self._left_dock,self._fluorescence_dock],[200,300],Qt.Orientation.Horizontal)
@@ -2814,6 +2881,8 @@ class MainWindow(QMainWindow):
 
     def save_workspace_preferences(self):
         if not self.remember_layout_action.isChecked():return
+        self._saiviewer_timer.stop()
+        self.saiviewer_auto_sync_tick()
         if self.fullscreen_action.isChecked():self.fullscreen_action.setChecked(False)
         state=self._compact_state if self._compact_state is not None else self.saveState()
         self.settings.setValue("workspace/state-v2",state)
@@ -3010,7 +3079,7 @@ class MainWindow(QMainWindow):
             run_modal_task(self,lambda:export_overview(reader,selected,target,cancel=cancel,**opts),"正在导出全景和局部展示图…",cancel=cancel)
             if not self.record_published_rois(selected,target):return
             if QMessageBox.question(self,"全景组图已保存","在image-layout打开assay-matrix.json。是否打开目录？")==QMessageBox.StandardButton.Yes:
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+                self.open_image_layout_workspace(target)
         except ExportCancelled:self.statusBar().showMessage("全景导出已取消；没有发布新图片",6000)
         except Exception as exc:QMessageBox.warning(self,"导出未完成",str(exc))
         finally:c.external_read=False;c.refresh();self.navigator.rebuild()
@@ -3050,7 +3119,7 @@ class MainWindow(QMainWindow):
             target=Path(parent)/("image_layout_"+uuid4().hex[:12])
             result=self.ssi_task(lambda:build_project(selected,target,mode=mode),"正在生成原图字节及来源清单…")
             if QMessageBox.question(self,"组图工程已生成",f"{result['images']} 张展示图。请在 image-layout 实验矩阵中打开 assay-matrix.json；保留来源清单。是否打开目录？")==QMessageBox.StandardButton.Yes:
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+                self.open_image_layout_workspace(target)
         except Exception as exc:QMessageBox.warning(self,"组图工程未生成",str(exc))
 
     def export_multiple_slides(self):
@@ -3331,8 +3400,17 @@ class MainWindow(QMainWindow):
             self._roi_archive_valid=False
             self.roi_panel.archive_note.setText("项目恢复冲突；原记录保留，禁止覆盖："+str(exc))
 
-    def ssi_client(self):
-        from .ssi import SSIClient
+    def ssi_client(self,*,auto_start=False):
+        from .ssi import SSIClient,DEFAULT_URL,connect_or_start
+        if auto_start:
+            url=str(self.settings.value("ssi_url",DEFAULT_URL)).strip() or DEFAULT_URL
+            try:
+                client=self.ssi_task(lambda:connect_or_start(url),"正在检查本机 SSI；若未运行，将启动已安装的 SSI.exe…")
+                self.settings.setValue("ssi_url",url)
+                return client
+            except Exception as exc:
+                QMessageBox.warning(self,"SSI未就绪",str(exc)+"\n未开始写入；原始切片保持不变。")
+                return None
         url,ok=QInputDialog.getText(self,"本机SSI服务","请输入已启动SSI的本机HTTP地址及实际端口：",
                     text=str(self.settings.value("ssi_url","")))
         if not ok:
@@ -3470,9 +3548,6 @@ class MainWindow(QMainWindow):
         if not c.history_reviewed:
             QMessageBox.warning(self,"尚未核对","先核对历史标注状态及坐标")
             return
-        client=self.ssi_client()
-        if client is None:
-            return
         parent=QFileDialog.getExistingDirectory(self,"选择新副本的上级目录")
         if not parent:
             return
@@ -3483,6 +3558,9 @@ class MainWindow(QMainWindow):
             return
         if QMessageBox.question(self,"确认实验性迁移",
             "仅写入新MRXS副本，可能占用数GB磁盘。确认已关闭其他写入此切片的程序、在原查看器核对坐标，并允许创建副本？真实厂商兼容尚未验证。")!=QMessageBox.StandardButton.Yes:
+            return
+        client=self.ssi_client(auto_start=True)
+        if client is None:
             return
         try:
             with tempfile.TemporaryDirectory(prefix="bioslide-ssi-") as temp:
@@ -3507,6 +3585,118 @@ class MainWindow(QMainWindow):
                     "GeoJSON已导出。可供支持此格式的第三方工具使用。CaseViewer / SaiViewer尚未验证直接导入；未修改原始切片。")
             except (OSError,ValueError,TypeError) as exc:
                 QMessageBox.warning(self,"导出失败",str(exc))
+
+    def save_olyvia_current(self):
+        c=self.canvas
+        if c.reader is None or c.external_read or not self.active_path or Path(self.active_path).suffix.lower()!='.vsi':return
+        if not self._roi_archive_valid or not c.history_reviewed or c.history_preview:
+            QMessageBox.information(self,'先核对历史','请先确认历史标注及历史状态，再直接保存当前 VSI。');return
+        selected=tuple(r for r in c.rois if not r.legacy_source)
+        if not selected:
+            self.statusBar().showMessage('当前没有新增的 BioSlide ROI；原有 OlyVIA 标记已保留。',6000);return
+        reader,path=c.reader,self.active_path
+        options=dict(jar=getattr(reader,'jar',self.jar),series=reader.series,z=reader.z,t=reader.t)
+        reviewed=c.history_reviewed
+        report=None;error=None;expected=None
+        c.external_read=True;c.timer.stop()
+        try:
+            c.wait_for_read()
+            self.save_active_view()
+            if not self._roi_archive_valid:raise ValueError('源项目已变化，或本地 ROI 归档无法保存，请先刷新并核对')
+            from .roi_archive import source_signature
+            if source_signature(path,reader)!=self._measurement_source:
+                raise ValueError('源项目在打开后变化，请先刷新并核对')
+            meta=self._olyvia_meta or olyvia.load(path,reader)
+            import hashlib
+            expected=hashlib.sha256(meta['raw']).hexdigest()
+            report=run_modal_task(self,lambda:olyvia_write.save_current(path,reader,selected,
+                expected_sha256=expected,release_reader=reader.close),
+                '正在直接保存当前 VSI 的 ROI，自动备份并校验标注…')
+        except Exception as exc:error=str(exc)
+        finally:
+            c.external_read=False
+            if getattr(reader,'_closed',False):
+                try:
+                    # The previous archive was saved before releasing the decoder.
+                    # Rebind it only through the existing calibrated recovery checks.
+                    self.attach(open_slide(path,**options),path,path_key=path)
+                    if self._roi_archive_valid and not self.history_issues:
+                        import hashlib
+                        expected_current=report['output_sha256'] if report is not None else expected
+                        if expected_current and hashlib.sha256(Path(path).read_bytes()).hexdigest()==expected_current:
+                            self.cancel_history_preview()
+                            c.history_reviewed=reviewed
+                            self.save_roi_annotations()
+                except Exception as exc:
+                    self._roi_archive_valid=False;c.history_reviewed=False
+                    c.timer.stop()
+                    error=(error+'\n' if error else '')+'重新打开切片失败：'+str(exc)
+            else:c.refresh()
+        if error:
+            QMessageBox.warning(self,'直接保存未完成',error)
+            return
+        if report is not None:
+            if report.get('unchanged'):
+                message='ROI 已保存；本次没有更改，无需重复备份。'
+            else:
+                message=f"已直接保存 {len(selected)} 个 ROI 到当前 VSI；自动备份：{report['backup']}。请在 OlyVIA 重新打开此切片。"
+            self.roi_panel.history_note.setText(message)
+            self.statusBar().showMessage(message,12000)
+
+    def save_olyvia_copy(self):
+        c=self.canvas
+        if c.reader is None or c.external_read or not self.active_path or Path(self.active_path).suffix.lower()!='.vsi':
+            QMessageBox.information(self,'选择 VSI','请打开原始 VSI 的正确组织层。');return
+        if not self._roi_archive_valid or not c.history_reviewed or c.history_preview:
+            QMessageBox.information(self,'先核对历史','请先确认历史标注及历史状态，再导出回写副本。');return
+        eligible=[r for r in c.rois if not r.legacy_source]
+        if not eligible:
+            QMessageBox.information(self,'没有新 ROI','请先在 BioSlide 新建需要传给 OlyVIA 的 ROI；历史保护区会保留在副本中。');return
+        dialog=QDialog(self);dialog.setWindowTitle('传给 OlyVIA · 选择 ROI')
+        layout=QVBoxLayout(dialog)
+        hint=QLabel('生成含完整配套像素文件的新 VSI 项目，保留已有标记。选择的 ROI 使用固定身份更新，不重复添加。删除不会自动传播。当前支持已验证的多边形测量结构；存储空间不足时停止导出。')
+        hint.setWordWrap(True);layout.addWidget(hint)
+        items=QListWidget();layout.addWidget(items)
+        for roi in eligible:
+            item=QListWidgetItem(f"{roi.group or '未分组'} · {roi.label or roi.uid[:8]} · {roi.width}×{roi.height}")
+            item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if not c.selected_uids or roi.uid in c.selected_uids else Qt.CheckState.Unchecked)
+            items.addItem(item)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);layout.addWidget(buttons)
+        if dialog.exec()!=QDialog.DialogCode.Accepted:return
+        selected=tuple(r for i,r in enumerate(eligible) if items.item(i).checkState()==Qt.CheckState.Checked)
+        if not selected:return
+        folder=QFileDialog.getExistingDirectory(self,'选择 OlyVIA 副本输出目录')
+        if not folder:return
+        from datetime import datetime
+        from threading import Event
+        destination=Path(folder)/(Path(self.active_path).stem+'-OlyVIA-'+datetime.now().strftime('%Y%m%d-%H%M%S'))
+        cancel=Event()
+        c.external_read=True;c.timer.stop()
+        try:
+            c.wait_for_read()
+            from .roi_archive import source_signature
+            if source_signature(self.active_path,c.reader)!=self._measurement_source:
+                raise ValueError('源项目在打开后变化，请先刷新并核对')
+            output,report=run_modal_task(self,lambda:olyvia_write.export_copy(self.active_path,c.reader,selected,destination,cancel=cancel),
+                '正在生成 OlyVIA 副本并校验标记；大型切片需要复制配套图像文件…',cancel=cancel)
+            box=QMessageBox(self)
+            box.setWindowTitle('OlyVIA 副本已生成')
+            box.setText(f"新增 {len(report['inserted'])} 项，更新 {len(report['updated'])} 项；副本共 {report['output_count']} 个标记。\n按 OlyVIA 像素中心对齐，最大取整 {report['max_rounding_pixels']:.3g} 原图像素。\n请在 OlyVIA 核对本次输出的组织层和边界。返回 BioSlide 时打开同一副本，并刷新历史标注。\n{output}")
+            open_button=box.addButton('用 OlyVIA 打开副本',QMessageBox.ButtonRole.ActionRole)
+            box.addButton('完成',QMessageBox.ButtonRole.AcceptRole)
+            box.exec()
+            if box.clickedButton()==open_button:
+                executable=Path(os.environ.get('ProgramFiles',r'C:\Program Files'))/'OlyVIA'/'xvViewer.exe'
+                if executable.is_file():
+                    import subprocess
+                    subprocess.Popen([str(executable),str(output)])
+                else:os.startfile(str(output))
+        except Exception as exc:
+            QMessageBox.warning(self,'副本导出未完成',str(exc))
+        finally:
+            c.external_read=False;c.refresh();self.navigator.rebuild()
 
     def save_portable(self):
         c=self.canvas
@@ -3544,18 +3734,126 @@ class MainWindow(QMainWindow):
     def scan_history(self,path):
         c=self.canvas
         self.history_issues=[]
+        self._history_candidates=()
         self.roi_panel.show_preview([])
         c.history_reviewed=path is None
+        self.roi_panel.olyvia_button.setEnabled(bool(path and Path(path).suffix.lower()=='.vsi'))
         if path is None:
             self.roi_panel.history_note.setText("演示数据")
             return
         try:
             found=candidates(path)
+            self._history_candidates=found
+            if Path(path).suffix.lower()=='.mrxs' and c.reader is not None:
+                rows,issues=read_mrxs_caseviewer(path,c.reader.info)
+                self.history_issues=list(issues)
+                self.roi_panel.show_preview(rows)
+                note=(f'CaseViewer MRXS 内嵌标注：发现 {len(rows)} 个多边形。请核对蓝色保护框与原软件位置后确认导入。'
+                      if rows else '未读取到受支持的 MRXS 内嵌多边形；这不代表该切片没有其他类型或服务端标注。')
+                if issues:note+=f' 未恢复 {len(issues)} 项。'
+                self.roi_panel.history_note.setText(note+'\n'+'\n'.join(issues[:8]))
+                return
             message=("发现可能的配套标注："+", ".join(p.name for p in found[:8]) if found else
                      "未发现已知命名的配套文件，不代表从未标注。")
             self.roi_panel.history_note.setText(message+"\n请导入历史标注或明确确认历史状态后再新增ROI。")
-        except OSError as exc:
+            if Path(path).suffix.lower()=='.vsi':
+                self.refresh_olyvia_history()
+        except (OSError,ValueError) as exc:
             self.roi_panel.history_note.setText("配套文件搜索失败："+str(exc))
+
+    def refresh_olyvia_history(self):
+        c=self.canvas
+        if c.reader is None or c.external_read or not self.active_path or Path(self.active_path).suffix.lower()!='.vsi':
+            return
+        c.history_reviewed=False
+        try:
+            path=self.active_path
+            stat=Path(path).stat()
+            source=self._measurement_source or {}
+            if (stat.st_size,stat.st_mtime_ns)!=(source.get('size'),source.get('mtime_ns')):
+                # Reload metadata after the other viewer saves. A separate pixel/geometry
+                # identity permits recovery; the original source-bound archive stays intact.
+                reader=c.reader
+                c.timer.stop()
+                c.wait_for_read()
+                options=dict(jar=getattr(reader,'jar',self.jar),series=reader.series,z=reader.z,t=reader.t)
+                new_reader=open_slide(path,**options)
+                self.file_options[path]=options
+                self.attach(new_reader,path,path_key=path)
+                return
+            if not self._roi_archive_valid:
+                raise ValueError('旧归档或像素身份无法核验，暂不能刷新；原保护区归档已保留')
+            from .roi_archive import source_signature
+            if source_signature(path,c.reader)!=self._measurement_source:
+                raise ValueError('切片像素或配套文件已变化，请关闭后重新打开并核对')
+            rows,issues=olyvia.history(path,c.reader,getattr(self,'_olyvia_meta',None))
+            old=[r for r in c.rois if r.legacy_kind=='OlyVIA polygon']
+            current={r.uid for r in rows}
+            retained=sum(r.uid not in current for r in old)
+            baselines=olyvia.sync_rows(path,getattr(self,'_olyvia_meta',None) or olyvia.load(path,c.reader),c.reader)
+            _,conflicts=olyvia_write.merge_import(c.rois,rows,c.reader.info,baselines)
+            self.cancel_history_preview()
+            self.history_issues=list(issues)
+            self.roi_panel.show_preview(rows)
+            note=f'OlyVIA：当前组织层发现 {len(rows)} 个多边形，未恢复 {len(issues)} 项。'
+            if rows:note+=' 请核对蓝色原顶点与原软件一致，再确认导入。'
+            else:note+=' 未读出区域不代表从未标注；请核对原软件。'
+            if retained:note+=f' {retained} 个旧保护区在新标记中已移动、修改或缺失，仍保留防重复，不自动删除。'
+            if conflicts:note+=f' 有 {conflicts} 个返回 ROI 与本地位置或文字冲突；确认导入时同时保留原记录和返回位置的保护区。'
+            if getattr(self,'_olyvia_recovered',False):note+=' 已按未变的配套文件及坐标校准恢复旧 ROI；需重新核对历史状态。'
+            self.roi_panel.history_note.setText(note+'\n'+'\n'.join(issues[:8]))
+        except Exception as exc:
+            self.cancel_history_preview()
+            self.history_issues=[str(exc)]
+            self.roi_panel.history_note.setText('OlyVIA 标注未恢复，禁止将其视为无标注：'+str(exc))
+            c.refresh()
+
+    def refresh_saiviewer_history(self):
+        c=self.canvas
+        if c.reader is None or not self.active_path or not self._roi_archive_valid:
+            return
+        c.history_reviewed=False
+        try:
+            rows,issues,sidecar,_=saiviewer.read_tracepoints(self.active_path,c.reader.info)
+            self.cancel_history_preview()
+            self.history_issues=list(issues)
+            if rows:
+                self.roi_panel.show_preview(rows)
+            self.roi_panel.history_note.setText(
+                f"SaiViewer 当前侧车标注：{len(rows)} 个多边形，{len(issues)} 个项目未导入。请核对预览后确认导入。\n"
+                f"文件：{sidecar['tracepoints']}\n"+"\n".join(issues[:8]))
+        except Exception as exc:
+            self.cancel_history_preview()
+            self.history_issues=[str(exc)]
+            self.roi_panel.history_note.setText("SaiViewer 标注未读取；没有改动本地 ROI："+str(exc))
+
+    def write_saiviewer_rois(self):
+        c=self.canvas
+        if c.reader is None or not self.active_path or not self._roi_archive_valid:
+            return
+        if not c.history_reviewed:
+            QMessageBox.warning(self,"尚未核对 SaiViewer 标注","先导入并核对 SaiViewer 当前标注；确认无遗漏后，点击‘确认历史状态’再写入。")
+            return
+        pending=[r for r in c.rois if not r.legacy_source and not r.export_count]
+        if not pending:
+            QMessageBox.information(self,"没有待同步 ROI","当前没有新的 BioSlide ROI 需要追加。")
+            return
+        if QMessageBox.question(self,"追加 BioSlide ROI 到 SaiViewer",
+            f"将 {len(pending)} 个新 ROI 追加到 SaiViewer tracePoints.json。BioSlide 会先备份标注文件；必须关闭 SaiViewer 后继续。原始切片文件不会改写。确认继续？")!=QMessageBox.StandardButton.Yes:
+            return
+        try:
+            result=run_modal_task(self,lambda:saiviewer.write_new_rois(
+                self.active_path,c.reader.info,tuple(c.rois),confirmed=True),
+                "正在安全追加 SaiViewer ROI，并创建原标注备份…")
+            for uid in result["bioslide_uids"]:
+                c.mark_exported(uid)
+            QMessageBox.information(self,"SaiViewer 同步完成",
+                f"新增 {len(result['added_ids'])} 个 ROI；识别并关联 {len(result['adopted_ids'])} 个已有 ROI。\n"
+                f"标注文件：{result['tracepoints']}\n同步记录：{result['mapping']}\n"
+                f"备份：{'; '.join(result['backup_paths']) if result['backup_paths'] else '原标注文件不存在，无需备份'}\n"
+                "请重新打开或刷新该切片，在 SaiViewer 中核对位置和名称。")
+        except Exception as exc:
+            QMessageBox.warning(self,"SaiViewer 同步未完成",str(exc)+"\n原切片未写入；如已生成标注备份，请先核对备份和当前侧车内容。")
 
     def import_history(self):
         if self.canvas.reader is None or not self._roi_archive_valid:
@@ -3611,12 +3909,19 @@ class MainWindow(QMainWindow):
             message="请确认当前选择的候选与旧裁剪图实际组织结构一致。仅保存此候选保护区；不能证明图像身份。"
         else:
             message="请确认已将预览位置与原软件逐一核对（包括场景、比例、偏移和边界）。历史保护区不是可直接导出的原始ROI。"
+            if all(r.legacy_kind=='OlyVIA polygon' for r in incoming):
+                message+=' 返回 ROI 若与本地记录冲突，将同时保留修改前后的区域保护，不覆盖本地记录。'
         if self.history_issues:
             message+=f" 尚有 {len(self.history_issues)} 项未恢复，导入后仍需单独确认历史状态。"
         if QMessageBox.question(self,"确认历史坐标",message)!=QMessageBox.StandardButton.Yes:
             return
         try:
-            c.rois=merge_reviewed(c.rois,incoming,c.reader.info)
+            if all(r.legacy_kind=='OlyVIA polygon' for r in incoming):
+                baselines=olyvia.sync_rows(self.active_path,self._olyvia_meta or olyvia.load(self.active_path,c.reader),c.reader)
+                c.rois,conflicts=olyvia_write.merge_import(c.rois,incoming,c.reader.info,baselines)
+            elif all(r.legacy_kind=='SaiViewer polygon' for r in incoming):
+                c.rois=saiviewer.merge_reviewed(c.rois,incoming,c.reader.info)
+            else:c.rois=merge_reviewed(c.rois,incoming,c.reader.info)
         except ValueError as exc:
             QMessageBox.warning(self,"未导入",str(exc))
             return
@@ -3634,7 +3939,18 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(self,"确认历史状态",
             "是否已核对所有旧标注，或确认此切片没有需要保护的历史区域？未导入的标注无法参与防重复。确认后仅本次打开允许新增ROI。") == QMessageBox.StandardButton.Yes:
             c.history_reviewed=True
+            if self._saiviewer_timer.isActive():QTimer.singleShot(0,self.saiviewer_auto_sync_tick)
             self.roi_panel.history_note.setText("历史状态已由用户确认（本次打开有效）")
+
+    def open_image_layout_workspace(self,target):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        page=Path(str(self.settings.value("analysis/image-layout/matrix","")))
+        if page.is_file() and page.name.casefold()=="matrix.html":
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(page)))
+            self.statusBar().showMessage(f"image-layout 已打开；请在工作台载入 {Path(target)/'assay-matrix.json'}",10000)
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
 
     def configure_analysis_engines(self):
         dialog=QDialog(self)
@@ -3643,7 +3959,7 @@ class MainWindow(QMainWindow):
         note=QLabel("仅配置可信本机Python解释器和Adaptive Lab源码入口。Quant Pro须在对应环境安装最新版；不自动安装或下载。")
         note.setWordWrap(True);form.addRow(note)
         fields={}
-        for key,title in (("quant-pro/python","Quant Pro Python"),("adaptive-lab/python","Adaptive Lab Python"),("adaptive-lab/app","Adaptive Lab app.py")):
+        for key,title in (("quant-pro/python","Quant Pro Python"),("adaptive-lab/python","Adaptive Lab Python"),("adaptive-lab/app","Adaptive Lab app.py"),("image-layout/matrix","image-layout matrix.html")):
             row=QHBoxLayout()
             field=QLineEdit(str(self.settings.value("analysis/"+key,"")))
             field.setReadOnly(True);fields[key]=field
@@ -4466,6 +4782,15 @@ class MainWindow(QMainWindow):
             if self.settings.status()!=QSettings.Status.NoError:
                 raise OSError("local settings write failed")
             self._roi_saved_raw=raw
+            identity=getattr(self,'_olyvia_identity',None)
+            if identity is not None:
+                # A second source-independent recovery slot is allowed only when
+                # selected-stack geometry and all companion-file stats still match.
+                if olyvia.pixel_identity(self.active_path,self.canvas.reader,self._olyvia_meta)!=identity:
+                    raise ValueError('VSI 配套像素文件发生变化，未更新恢复快照')
+                self.settings.setValue(olyvia.snapshot_key(self.active_path,self.canvas.reader),
+                    json.dumps({'identity':identity,'rois':[asdict(r) for r in self.canvas.rois]},ensure_ascii=False))
+                self.settings.sync()
             self.roi_panel.archive_note.setText(f"已自动保存 {len(self.canvas.rois)} 个ROI至本机")
         except (OSError,ValueError,TypeError) as exc:
             self._roi_archive_valid=False
@@ -4485,13 +4810,22 @@ class MainWindow(QMainWindow):
                 self.canvas.rois=decode_archive(path,reader,json.loads(raw))
             else:
                 from .vendor_bundle import MULTIFILE
+                recovered=False
+                if Path(path).suffix.lower()=='.vsi' and getattr(self,'_olyvia_identity',None) is not None:
+                    snapshot=self.settings.value(olyvia.snapshot_key(path,reader))
+                    if snapshot is not None:
+                        self.canvas.rois=olyvia.recover(json.loads(snapshot),self._olyvia_identity,reader.info)
+                        self._olyvia_recovered=True
+                        recovered=True
                 if Path(path).suffix.lower() in MULTIFILE|{".mrxs"}:
                     # A changed companion directory or a legacy signature must never
                     # silently turn a slide with annotations into an empty archive.
                     for key in self.settings.allKeys():
                         if key.startswith("roi_annotations/"):
                             rec=json.loads(self.settings.value(key))
-                            if rec.get("source",{}).get("path")==str(Path(path).resolve()):
+                            old_source=rec.get('source',{})
+                            same_scene=all(old_source.get(k)==getattr(reader,k,None) for k in ('series','z','t'))
+                            if not recovered and same_scene and old_source.get("path")==str(Path(path).resolve()):
                                 raise ValueError("发现旧多文件切片归档或配套数据变化；请备份并人工核对，禁止自动覆盖")
                 old=project.legacy_tiff_archive(path,reader,self.settings)
                 if old is not None:
@@ -4570,9 +4904,25 @@ class MainWindow(QMainWindow):
         self.canvas.zoom_at(factor,QPointF(self.canvas.width()/2,self.canvas.height()/2))
 
     def attach(self,reader,source,*,path_key=None):
+        self._saiviewer_timer.stop()
+        self._saiviewer_sidecar=None
+        self._saiviewer_seen_stat=None
+        self._saiviewer_blocked=False
+        self._saiviewer_waiting=False
         self.save_active_view()
         self.source=str(source)
         self.active_path=path_key
+        self.save_vsi_action.setEnabled(bool(path_key and Path(path_key).suffix.lower()=='.vsi'))
+        self._olyvia_meta=None
+        self._olyvia_identity=None
+        self._olyvia_recovered=False
+        self._olyvia_error=None
+        if path_key and Path(path_key).suffix.lower()=='.vsi':
+            try:
+                self._olyvia_meta=olyvia.load(path_key,reader)
+                self._olyvia_identity=olyvia.pixel_identity(path_key,reader,self._olyvia_meta)
+            except (ValueError,OSError,UnicodeError) as exc:
+                self._olyvia_error=str(exc)
         self._restoring_rois=True
         try:
             self.canvas.set_reader(reader)
@@ -4625,6 +4975,18 @@ class MainWindow(QMainWindow):
         self.batch_lock_pending.discard(path_key)
         record=self.batch_pending.pop(path_key,None) or self.display_states.get(path_key)
         recipe_error=None
+        self.fluorescence_panel.source_styles=None
+        self.fluorescence_panel.source_display.setEnabled(False)
+        if allowed and path_key and Path(path_key).suffix.lower()=='.vsi':
+            try:
+                styles=olyvia.display_styles(path_key,reader,self._olyvia_meta)
+                if styles is not None:
+                    self.fluorescence_panel.source_styles=styles
+                    self.fluorescence_panel.source_display.setEnabled(True)
+                    if record is None:self.fluorescence_panel.restore_styles(styles,True)
+                if record is None:self.brighten_all_channels()
+            except (ValueError,OSError,UnicodeError) as exc:
+                self.fluorescence_panel.note.setText('未能读取 VSI 显示参数：'+str(exc)+'；可点击全部通道自动提亮。')
         if record is not None:
             try:
                 self.apply_recipe(record)
@@ -4640,6 +5002,95 @@ class MainWindow(QMainWindow):
         self.update_status()
         if recipe_error:
             self.statusBar().showMessage("未应用调色方案："+recipe_error,8000)
+
+        if path_key and self._roi_archive_valid and (Path(path_key).parent/"SaiviewerSetting").is_dir():
+            self._saiviewer_timer.start()
+            self.saiviewer_auto_sync_tick()
+
+    def saiviewer_auto_sync_tick(self):
+        """Poll SaiViewer's sidecar and safely append new BioSlide ROIs."""
+        c=self.canvas
+        if self._saiviewer_busy or c.reader is None or not self.active_path or not self._roi_archive_valid:
+            return
+        if c.history_preview:return
+        if self._saiviewer_sidecar is None:
+            try:self._saiviewer_sidecar=saiviewer.locate_sidecar(self.active_path)
+            except (OSError,ValueError):return
+        sidecar=self._saiviewer_sidecar
+        try:
+            try:
+                stat=sidecar["tracepoints"].stat()
+                current=(stat.st_size,stat.st_mtime_ns)
+            except FileNotFoundError:
+                current=(0,0)
+            if current!=self._saiviewer_seen_stat:
+                self._saiviewer_busy=True
+                try:
+                    rows,issues,sidecar,_=saiviewer.read_tracepoints(self.active_path,c.reader.info)
+                    merged=saiviewer.merge_reviewed(c.rois,rows,c.reader.info)
+                    added=len(merged)-len(c.rois)
+                    old_by_uid={r.uid:r for r in c.rois}
+                    updated=sum(r.uid in old_by_uid and r!=old_by_uid[r.uid] for r in merged)
+                    self._saiviewer_sidecar=sidecar
+                    self._saiviewer_seen_stat=current
+                    self._saiviewer_blocked=False
+                    protected_elsewhere=any(r.legacy_source and not r.legacy_source.startswith("SaiViewer:") for r in merged)
+                    if not issues and not getattr(self,"_history_candidates",()) and not c.history_preview and not protected_elsewhere:
+                        c.history_reviewed=True
+                    if added or updated:
+                        c.rois=merged
+                        c.rois_changed.emit()
+                    if updated:
+                        self.roi_panel.history_note.setText(f"SaiViewer 自动更新了 {updated} 个已有 ROI 的位置或名称。")
+                        self.statusBar().showMessage(f"SaiViewer 自动更新：{updated} 个已有 ROI。",8000)
+                    if issues:
+                        c.history_reviewed=False
+                        self.roi_panel.history_note.setText(
+                            f"SaiViewer 自动同步：导入 {added} 个新 ROI；{len(issues)} 项需要检查。\n"+
+                            "\n".join(issues[:8]))
+                    elif added:
+                        self.roi_panel.history_note.setText(
+                            f"SaiViewer 自动导入了 {added} 个新 ROI；坐标与图像指纹已核验。")
+                    if added or issues:
+                        self.statusBar().showMessage(f"SaiViewer 自动导入：新增 {added} 个 ROI；请检查历史状态。",8000)
+                except ValueError as exc:
+                    self._saiviewer_seen_stat=current
+                    self._saiviewer_blocked=True
+                    c.history_reviewed=False
+                    self.roi_panel.history_note.setText("SaiViewer 自动同步遇到标注冲突；未覆盖任何 ROI："+str(exc))
+                    self.statusBar().showMessage("SaiViewer ROI 有冲突；已暂停自动写回，请检查 ROI 面板。",10000)
+                    return
+                finally:
+                    self._saiviewer_busy=False
+            if self._saiviewer_blocked or not c.history_reviewed or c.history_preview:
+                return
+            pending=[r for r in c.rois if not r.legacy_source and not r.export_count]
+            if not pending:return
+            self._saiviewer_busy=True
+            try:
+                result=saiviewer.write_new_rois(self.active_path,c.reader.info,tuple(c.rois),confirmed=True)
+            finally:
+                self._saiviewer_busy=False
+            for uid in result["bioslide_uids"]:c.mark_exported(uid)
+            try:
+                stat=sidecar["tracepoints"].stat();self._saiviewer_seen_stat=(stat.st_size,stat.st_mtime_ns)
+            except OSError:pass
+            self._saiviewer_waiting=False
+            self.roi_panel.history_note.setText(
+                f"SaiViewer 自动同步完成：写入 {len(result['added_ids'])} 个 ROI。备份数：{len(result['backup_paths'])}。"
+                "请在 SaiViewer 下次打开该切片时核对。")
+            self.statusBar().showMessage(f"SaiViewer 自动写入完成：新增 {len(result['added_ids'])} 个 ROI。",8000)
+        except RuntimeError as exc:
+            if "Close SaiViewer" in str(exc):
+                if not self._saiviewer_waiting:
+                    self.statusBar().showMessage("BioSlide ROI 已排队；关闭 SaiViewer 后会自动写入并备份。",8000)
+                self._saiviewer_waiting=True
+                return
+            self._saiviewer_blocked=True
+            self.roi_panel.history_note.setText("SaiViewer 自动同步已暂停；没有覆盖标注："+str(exc))
+        except (OSError,ValueError,TypeError) as exc:
+            self._saiviewer_blocked=True
+            self.roi_panel.history_note.setText("SaiViewer 自动同步已暂停；没有覆盖标注："+str(exc))
 
     def demo(self):
         if self.canvas.external_read:return
@@ -4659,6 +5110,35 @@ class MainWindow(QMainWindow):
             self.channel_box.setEnabled(styles is None)
             self.canvas.set_fluorescence(styles)
             self.navigator.rebuild()
+
+    def brighten_all_channels(self):
+        c=self.canvas
+        panel=self.fluorescence_panel
+        if c.reader is None or c.external_read or not panel.isEnabled() or panel.lock.isChecked() or panel.compare.isChecked():
+            return
+        c.external_read=True
+        c.timer.stop()
+        try:
+            c.wait_for_read()
+            styles=run_modal_task(self,lambda:auto_display_styles(c.reader),'正在采样并提亮全部荧光通道；原始像素不变…')
+            # Retain user colors and visibility when changing only display windows.
+            styles=tuple(replace(s,color=old.color,enabled=old.enabled) for s,old in zip(styles,panel.styles,strict=True))
+            panel.restore_styles(styles,True)
+            panel.note.setText('已按固定网格采样提亮全部通道；显示调整不改变原始像素或定量结果。')
+        except Exception as exc:
+            panel.sample_note.setText('自动提亮失败，保留原显示：'+str(exc))
+        finally:
+            c.external_read=False
+            c.refresh()
+            self.navigator.rebuild()
+
+    def restore_vsi_display(self):
+        panel=self.fluorescence_panel
+        if panel.lock.isChecked() or panel.compare.isChecked():return
+        styles=getattr(panel,'source_styles',None)
+        if styles:
+            panel.restore_styles(styles,True)
+            panel.note.setText('已恢复 VSI 中保存的显示窗口、Gamma 和伪彩色；可能与 OlyVIA 未保存的当前调色不同。')
 
     def channel_changed(self,index):
         if index>=0 and self.canvas.reader is not None:

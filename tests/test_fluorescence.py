@@ -40,3 +40,18 @@ def test_gamma_window_and_sampling():
         assert sum(s["counts"])==s["n"]
         assert s["low"]<s["high"]
         assert s==sample_histogram(r,0)
+
+
+def test_auto_display_preserves_weak_unsigned_signal():
+    from bioslide.fluorescence import auto_display_styles
+    from bioslide.reader import SlideInfo,Level
+    class DimReader:
+        info=SlideInfo((Level(128,128),),('DAPI',),'uint16')
+        def read_region(self,region,channels):
+            return np.linspace(50,1000,128*128,dtype=np.uint16).reshape(1,128,128)
+    style=auto_display_styles(DimReader())[0]
+    assert style.low==0 and 900<style.high<1100 and style.gamma>1
+    raw=np.array([[50,1000]],dtype=np.uint16)
+    out=compose([raw],[style],1,2)
+    assert out[0,0,2]>0 and out[0,1,2]>240
+    assert raw.tolist()==[[50,1000]]

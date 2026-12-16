@@ -36,6 +36,46 @@ def test_preview_fixed_range():
     assert a[0,0,1]==32768
 
 
+def test_historical_roi_cannot_be_overridden(app):
+    from dataclasses import replace
+    from bioslide.roi import ROI
+    w=MainWindow()
+    try:
+        w.attach(SyntheticReader(width=512,height=512),'demo')
+        historical=ROI(100,100,80,80,legacy_source='OlyVIA:verified')
+        w.canvas.rois=[historical]
+        w.canvas.allow_overlap_once=True
+        with pytest.raises(ValueError,match='历史保护区'):
+            w.canvas.add_roi(ROI(100,100,10,10),allow_overlap=True)
+        assert w.canvas.rois==[historical]
+    finally:w.close()
+
+
+def test_olyvia_copy_export_menu_is_available(app):
+    w=MainWindow()
+    try:
+        assert any('OlyVIA 可读 VSI 副本' in action.text() for action in w.history_menu.actions())
+        assert w.save_vsi_action.shortcut().toString()=='Ctrl+S'
+        assert w.save_vsi_action in w.history_menu.actions()
+    finally:w.close()
+
+
+def test_all_channel_brightness_respects_lock(app):
+    w=MainWindow()
+    try:
+        w.attach(SyntheticReader(width=512,height=512),'demo')
+        panel=w.fluorescence_panel
+        before=panel.styles
+        w.brighten_all_channels()
+        assert panel.mode.isChecked() and panel.styles!=before
+        assert all(s.gamma==1.3 for s in panel.styles)
+        panel.lock.setChecked(True)
+        locked=panel.styles
+        w.brighten_all_channels()
+        assert panel.styles==locked
+    finally:w.close()
+
+
 def test_synthetic_viewport(app):
     w=MainWindow()
     w.show()
@@ -286,6 +326,49 @@ def test_background_decode_and_stale_channel(app):
         reader.release.set()
         w.close()
     assert reader._closed
+
+def test_saiviewer_sync_controls_present(app):
+    w=MainWindow()
+    try:
+        assert w.roi_panel.saiviewer_button.text()=="查看 / 手动刷新 SaiViewer ROI"
+        assert w.roi_panel.saiviewer_write_button.text()=="立即同步 SaiViewer ROI"
+        assert w._saiviewer_timer.interval()==1500
+        assert hasattr(w,"refresh_saiviewer_history") and hasattr(w,"write_saiviewer_rois")
+    finally:
+        w.close()
+
+def test_saiviewer_auto_import_and_write(app,tmp_path,monkeypatch):
+    import hashlib,json
+    from PySide6.QtCore import QSettings
+    from bioslide.roi import ROI
+    from bioslide import saiviewer
+    slide=tmp_path/"auto.svs";slide.write_bytes(b"synthetic slide identity")
+    folder=tmp_path/"SaiviewerSetting";folder.mkdir()
+    image_id=hashlib.md5(slide.read_bytes()).hexdigest()
+    setting={"filename":"auto","path":str(slide),"md5":image_id,"imageSize":{"x":300,"y":220}}
+    (folder/f"{image_id}-setting.json").write_text(json.dumps(setting),encoding="utf-8")
+    points=folder/f"{image_id}-tracePoints.json"
+    points.write_text(json.dumps([{"type":"polygon","id":1,"Cname":"external",
+        "points":[{"x":10,"y":20},{"x":40,"y":20},{"x":40,"y":60},{"x":10,"y":60}]}]),encoding="utf-8")
+    settings=QSettings(str(tmp_path/"prefs.ini"),QSettings.Format.IniFormat)
+    w=MainWindow(settings=settings)
+    try:
+        w.attach(SyntheticReader(width=300,height=220),str(slide),path_key=str(slide))
+        assert w._saiviewer_timer.isActive()
+        assert len(w.canvas.rois)==1 and w.canvas.rois[0].legacy_kind=="SaiViewer polygon"
+        assert w.canvas.history_reviewed
+        w.canvas.rois.append(ROI(150,110,24,18,label="automatic",uid="2"*32))
+        monkeypatch.setattr(saiviewer,"ensure_closed",lambda:(_ for _ in ()).throw(RuntimeError("Close SaiViewer before syncing")))
+        w.saiviewer_auto_sync_tick()
+        assert len(json.loads(points.read_text(encoding="utf-8")))==1
+        assert w._saiviewer_waiting
+        monkeypatch.setattr(saiviewer,"ensure_closed",lambda:None)
+        w.saiviewer_auto_sync_tick()
+        saved=json.loads(points.read_text(encoding="utf-8"))
+        assert len(saved)==2 and saved[-1]["Cname"]=="automatic"
+        assert next(r for r in w.canvas.rois if r.label=="automatic").export_count==1
+    finally:
+        w.close()
 
 
 @pytest.mark.skipif(not os.environ.get("BIOSLIDE_VSI") or not os.environ.get("BIOSLIDE_BF_JAR"),
@@ -572,6 +655,36 @@ def test_legacy_history_preview_and_gate(app,tmp_path):
         assert other.canvas.rois[0].legacy_name=="旧区"
     finally:
         other.close()
+
+
+def test_embedded_mrxs_caseviewer_history_preview_and_import(app,tmp_path,monkeypatch):
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QMessageBox
+    from bioslide.roi import ROI
+    path=tmp_path/'slide.mrxs';path.write_bytes(b'fixture')
+    side=path.with_suffix('');side.mkdir()
+    (side/'Slidedat.ini').write_text('[GENERAL]\nSLIDE_VERSION=01.03',encoding='ascii')
+    (side/'Index.dat').write_bytes(b'index')
+    caption='\u7528\u4e8e\u9020\u6a21'
+    xml=(f'<data><object_privilege/><slide_flag_data><slide_flag ObjectGUID="{{E5503F9A-24A8-4095-AA8F-1677C81F27D7}}"/>'
+         f'<SimpleBookmark Caption="{caption}" Desc=""/><polygon_data><polygon_points polypointcount="5">'
+         '<polygon_point polypointX="50" polypointY="60"/><polygon_point polypointX="54" polypointY="60"/>'
+         '<polygon_point polypointX="54" polypointY="65"/><polygon_point polypointX="50" polypointY="65"/>'
+         '<polygon_point polypointX="50" polypointY="60"/></polygon_points></polygon_data></slide_flag_data></data>')
+    (side/'Data0022.dat').write_bytes(xml.encode('utf-8'))
+    monkeypatch.setattr(QMessageBox,'question',lambda *a,**k:QMessageBox.StandardButton.Yes)
+    w=MainWindow(settings=QSettings(str(tmp_path/'prefs.ini'),QSettings.Format.IniFormat))
+    try:
+        w.attach(SyntheticReader(width=200,height=200),str(path),path_key=str(path.resolve()))
+        assert not w.canvas.history_reviewed
+        assert len(w.canvas.history_preview)==1
+        assert w.canvas.history_preview[0].legacy_name==caption
+        w.confirm_history_import()
+        assert not w.canvas.history_preview and len(w.canvas.rois)==1
+        assert w.canvas.rois[0].legacy_source and w.canvas.rois[0].legacy_points
+        w.ack_history()
+        assert w.canvas.history_reviewed
+    finally:w.close()
 
 
 def test_annotation_exchange_menu(app,tmp_path):

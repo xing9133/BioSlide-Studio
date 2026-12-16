@@ -1,10 +1,15 @@
 # BioSlide Studio — 科研数字切片工作站
 
-**V0.8.4-dev0 · 开发预览，非正式发行版。** 科研用途，不用于临床诊断。
+**V0.8.4-dev3 · 开发预览，非正式发行版。** 科研用途，不用于临床诊断。
 
-目标：普通科研人员免费、本地、CPU优先使用；原始切片只读。基本浏览、标注、调色及导出不依赖账号、付费AI或其他工作站。正式分发许可证和第三方依赖审计尚未完成，暂不提供EXE。
+目标：普通科研人员免费、本地、CPU优先使用；原始切片只读。基本浏览、标注、调色及导出不依赖账号、付费AI或其他工作站。正式分发许可证和第三方依赖审计尚未完成，暂未正式发布EXE，可使用下方脚本本地打包。
 
 ## 快速开始
+
+Windows 便携包：双击项目根目录 `build.bat` 自动安装打包依赖、生成 EXE 文件夹及 ZIP 并执行启动检查。详见 [Windows 一键打包](docs/BUILD-WINDOWS.md)。
+
+OlyVIA：支持已验证的 VSI 内嵌多边形历史标注导入、手动刷新及实验性原生 VSI 副本回写，并提供首次打开荧光提亮及恢复 VSI 显示参数。详见 [OlyVIA 标注与显示](docs/OLYVIA-ROI-CN.md)。
+
 Python 3.11+（建议使用独立虚拟环境）：
 ```
 python -m venv .venv
@@ -21,7 +26,7 @@ VSI、Leica等格式额外安装 bioformats 依赖，并自行准备 Java 17 和
 - 公开SVS、VSI/ETS真实样本读取通过；TIFF/OME-TIFF/BigTIFF集成通过。
 - 双引擎实际算法交接和结果恢复已通过；真实荧光组织准确性尚未验收。
 - image-layout真实浏览器联动及公开SVS全景/局部标尺验证已通过。
-- MRXS、XLEF/XLIF及TissueFAXS候选读取与配套文件检查，真实样本及CaseViewer/SaiViewer双向迁移仍待验证。
+- Real MRXS reading and embedded CaseViewer polygon preview/import are validated on the local model (18) IFI204+IBA1 slide; native writeback still requires the experimental SSI-to-new-copy workflow.
 - V0.8.0四套回归通过；V0.8.1大型切片合成压力测试通过；V0.8.2导出及归档保护回归通过；V0.8.3取消导出与读图互斥修复待验收。CPU microbenchmark不等于真实切片浏览帧率。
 
 ## 文档

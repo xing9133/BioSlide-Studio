@@ -6,8 +6,11 @@ from pathlib import Path
 import argparse
 import json
 import math
+import subprocess
 import shutil
 import sys
+import time
+from urllib.error import HTTPError,URLError
 from urllib.parse import quote,urlsplit
 from urllib.request import Request,build_opener,ProxyHandler,HTTPRedirectHandler
 from uuid import UUID
@@ -18,6 +21,38 @@ from .roi_archive import group_color
 
 PREFIX="/api/simpleslideinterface/v1"
 LIMIT=32*1024*1024
+DEFAULT_URL="http://127.0.0.1:5120"
+DEFAULT_SSI_EXE=Path(r"C:\Program Files\3DHISTECH\SimpleSlideInterface\Site\SSI.exe")
+
+def connect_or_start(url=DEFAULT_URL,*,executable=DEFAULT_SSI_EXE,timeout=45.,poll_interval=.5,
+                     popen=subprocess.Popen,sleep=time.sleep):
+    """Connect to local SSI or start its installed GUI executable and await readiness."""
+    client=SSIClient(url)
+    try:
+        client.version()
+        return client
+    except HTTPError:
+        # A service answered, so do not start another SSI instance to mask it.
+        raise
+    except (URLError,ConnectionError,TimeoutError,OSError) as first_error:
+        # This helper is called only by the explicit MRXS write-copy workflow.
+        # Keep all process execution pinned to the known, installed vendor path.
+        executable=Path(executable)
+        if not executable.is_file():
+            raise RuntimeError(f"SSI is not responding and its executable was not found: {executable}") from first_error
+        popen([str(executable)],cwd=str(executable.parent),close_fds=True)
+        deadline=time.monotonic()+timeout
+        last_error=first_error
+        while time.monotonic()<deadline:
+            sleep(min(poll_interval,max(0.,deadline-time.monotonic())))
+            try:
+                client.version()
+                return client
+            except HTTPError:
+                raise
+            except (URLError,ConnectionError,TimeoutError,OSError) as exc:
+                last_error=exc
+        raise TimeoutError(f"SSI did not become ready at {url} within {timeout:g} seconds") from last_error
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):
@@ -167,6 +202,31 @@ def verify_insert(before,after,payload,ids,tolerance=1.0):
     return {"verified":not changed and not unexpected and not (set(old)&set(ids)) and all(r["properties_match"] and r["within_tolerance"] for r in rows),
             "tolerance_px":tolerance,"existing_changed":changed,"unexpected_new_ids":unexpected,"inserted":rows}
 
+def _matching_legacy_anchor(rois,existing,width,height):
+    """Return a unique, exact CaseViewer polygon match as coordinate evidence."""
+    for roi in rois:
+        points=tuple(roi.legacy_points)
+        if not roi.legacy_source or len(points)<3:
+            continue
+        if any(x<0 or y<0 or x>width or y>height for x,y in points):
+            continue
+        caption=roi.legacy_name or roi.label
+        ring=[list(p) for p in points]
+        if ring[0]!=ring[-1]:
+            ring.append(ring[0])
+        expected={"type":"Feature","geometry":{"type":"Polygon","coordinates":[ring]},
+                  "properties":{"Caption":caption}}
+        matches=[f for f in existing.get("features",[])
+                 if (f.get("properties") or {}).get("Caption")==caption
+                 and polygon_error(expected,f)<=1e-6]
+        if len(matches)==1:
+            return {"caption":caption,"vertex_count":len(points)}
+    return None
+
+def _feature_fits_dimensions(feature,width,height):
+    points=polygon_points(feature)
+    return points is not None and all(0<=x<=width and 0<=y<=height for x,y in points)
+
 def load_source_backup(path,source):
     data=_read(path)
     if data.get("format")!="bioslide-rois" or data["archive"].get("version")!=1:
@@ -215,23 +275,31 @@ def read_history(client,source,output):
 
 def write_copy(client,source,backup,dest,*,confirmed=False):
     if not confirmed:
-        raise ValueError("必须在原软件核对坐标后显式确认")
+        raise ValueError("\u5fc5\u987b\u5148\u5728\u539f\u8f6f\u4ef6\u4e2d\u6838\u5bf9\u5750\u6807\u5e76\u660e\u786e\u786e\u8ba4")
     source=Path(source).resolve()
     dest=Path(dest).resolve()
     info,rois=load_source_backup(backup,source)
     if not any(not r.legacy_source for r in rois):
-        raise ValueError("没有待迁移的新ROI")
+        raise ValueError("\u6ca1\u6709\u5f85\u8fc1\u79fb\u7684\u65b0ROI")
     copied=copy_slide(source,dest)
     # No writes to original; keep copied specimen and receipts even on failure.
     version=client.version()
     with client.slide(copied,readonly=False) as token:
         props=client.properties(token)
         lv=info.levels[0]
-        if (props["Width"],props["Height"])!=(lv.width,lv.height):
-            raise ValueError("SSI与BioSlide原始尺寸不同；拒绝写入，需进一步坐标校验")
+        width,height=props["Width"],props["Height"]
         before=client.annotations(token)
         _write(dest/"ssi_before.geojson",before)
         payload=plan_insert(rois,before)
+        dimension_match=(width,height)==(lv.width,lv.height)
+        anchor=None
+        if payload["features"]:
+            if not all(_feature_fits_dimensions(f,width,height) for f in payload["features"]):
+                raise ValueError("\u5f85\u5199\u5165ROI\u8d85\u51faSSI\u56fe\u50cf\u8fb9\u754c\uff1b\u62d2\u7edd\u5199\u5165")
+            if not dimension_match:
+                anchor=_matching_legacy_anchor(rois,before,width,height)
+                if anchor is None:
+                    raise ValueError("SSI\u4e0eBioSlide\u56fe\u50cf\u5c3a\u5bf8\u4e0d\u540c\uff0c\u4e14\u6ca1\u6709\u552f\u4e00\u7cbe\u786e\u5386\u53f2ROI\u5750\u6807\u951a\u70b9\uff1b\u62d2\u7edd\u5199\u5165")
         _write(dest/"ssi_requested.geojson",payload)
         ids=client.insert(token,payload) if payload["features"] else []
         _write(dest/"ssi_inserted_ids.json",ids)
@@ -241,10 +309,12 @@ def write_copy(client,source,backup,dest,*,confirmed=False):
     _write(dest/"ssi_after.geojson",after)
     report=verify_insert(before,after,payload,ids)
     report.update(ssi_version=version,source=str(source),copy=str(copied),
-                  manual_viewer_check_required=True)
+                  manual_viewer_check_required=True,
+                  bioslide_dimensions=[lv.width,lv.height],ssi_dimensions=[width,height],
+                  coordinate_anchor=anchor)
     _write(dest/"ssi_verification.json",report)
     if not report["verified"]:
-        raise RuntimeError("复制切片回读校验不一致；保留副本与报告供人工复核")
+        raise RuntimeError("\u5f80\u8fd4\u6838\u9a8c\u5931\u8d25\uff1b\u91cd\u8bd5\u524d\u8bf7\u5148\u68c0\u67e5\u4fdd\u7559\u7684\u526f\u672c\u548c\u62a5\u544a")
     return report
 
 def main():

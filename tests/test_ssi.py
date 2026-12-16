@@ -5,7 +5,31 @@ import pytest
 from bioslide.reader import SyntheticReader
 from bioslide.roi import fixed_roi
 from bioslide.annotation_exchange import export_portable,read_geojson
-from bioslide.ssi import SSIClient,ssi_feature,plan_insert,verify_insert,write_copy,read_history
+from bioslide.ssi import SSIClient,ssi_feature,plan_insert,verify_insert,write_copy,read_history,connect_or_start
+
+def test_connect_or_start_only_launches_when_service_is_offline(tmp_path,monkeypatch):
+    import bioslide.ssi as ssi
+    exe=tmp_path/"SSI.exe";exe.write_bytes(b"fixture")
+    launches=[]
+    class Online:
+        def __init__(self,url):self.url=url
+        def version(self):return "1.2.0"
+    monkeypatch.setattr(ssi,"SSIClient",Online)
+    client=connect_or_start("http://127.0.0.1:5120",executable=exe,popen=lambda *a,**k:launches.append((a,k)))
+    assert client.version()=="1.2.0" and launches==[]
+
+    calls=[]
+    class StartsSlowly:
+        def __init__(self,url):self.url=url
+        def version(self):
+            calls.append(1)
+            if len(calls)<3:raise ConnectionError("not ready")
+            return "1.2.0"
+    monkeypatch.setattr(ssi,"SSIClient",StartsSlowly)
+    client=connect_or_start("http://127.0.0.1:5120",executable=exe,timeout=1,poll_interval=0,
+                            popen=lambda *a,**k:launches.append((a,k)),sleep=lambda _:None)
+    assert client.version()=="1.2.0"
+    assert len(launches)==1
 
 def test_payload_and_readback(tmp_path):
     with SyntheticReader(width=200,height=200) as r:
@@ -85,6 +109,56 @@ def test_copy_only_roundtrip(tmp_path):
     out=tmp_path/"history.geojson"
     read_history(fake,source,out)
     assert json.loads(out.read_text(encoding="utf-8"))["features"][0]["properties"]["Caption"]=="Control | 肺泡"
+
+
+def test_dimension_mismatch_needs_exact_legacy_coordinate_anchor(tmp_path):
+    from contextlib import contextmanager
+    from dataclasses import replace
+    from bioslide.roi import ROI
+    source=tmp_path/"source.mrxs"
+    source.write_bytes(b"slide")
+    side=source.with_suffix("")
+    side.mkdir()
+    (side/"Slidedat.ini").write_text("[fixture]\nname=synthetic",encoding="utf-8")
+    (side/"data.dat").write_bytes(b"original")
+    with SyntheticReader(width=200,height=200) as r:
+        anchor=ROI(80,90,40,30,label="anchor",legacy_source="CaseViewer fixture",
+                   legacy_name="anchor",legacy_kind="polygon",
+                   legacy_points=((60,75),(100,75),(100,105),(60,105)))
+        roi=replace(fixed_roi(140,140,20,20,0,"pixels",r.info),label="new")
+        backup=tmp_path/"anchored-archive.json"
+        export_portable(backup,source,r,[anchor,roi])
+    anchor_feature={"type":"Feature","id":str(uuid.uuid4()),
+                    "geometry":{"type":"Polygon","coordinates":[[[60,75],[100,75],[100,105],[60,105],[60,75]]]},
+                    "properties":{"Caption":"anchor","Description":"",
+                                  "LineColor":{"Red":0,"Green":0,"Blue":255}}}
+    class Fake:
+        def __init__(self,with_anchor):
+            self.rows=[anchor_feature] if with_anchor else []
+            self.inserted=False
+        def version(self): return "mock-v1"
+        @contextmanager
+        def slide(self,p,readonly=True): yield "token"
+        def properties(self,t): return {"Width":201,"Height":201}
+        def annotations(self,t): return {"type":"FeatureCollection","features":list(self.rows)}
+        def insert(self,t,payload):
+            self.inserted=True
+            ids=[str(uuid.uuid4()) for _ in payload["features"]]
+            self.rows.extend({**f,"id":i} for f,i in zip(payload["features"],ids))
+            return ids
+    fake=Fake(with_anchor=True)
+    report=write_copy(fake,source,backup,tmp_path/"anchored-copy",confirmed=True)
+    assert report["verified"]
+    assert report["coordinate_anchor"]=={"caption":"anchor","vertex_count":4}
+    assert report["bioslide_dimensions"]==[200,200]
+    assert report["ssi_dimensions"]==[201,201]
+    assert fake.inserted
+    assert source.read_bytes()==b"slide" and (side/"data.dat").read_bytes()==b"original"
+
+    no_anchor=Fake(with_anchor=False)
+    with pytest.raises(ValueError):
+        write_copy(no_anchor,source,backup,tmp_path/"unanchored-copy",confirmed=True)
+    assert not no_anchor.inserted
 
 
 def test_http_loopback_utf8(tmp_path):
